@@ -4,6 +4,7 @@
 import demoFixtures from './demo-fixtures.json'
 import defaultServerReadme from '../../src-tauri/resources/server-readme.txt?raw'
 import { changedParts } from '../lib/fileNames'
+import { showcase, showcaseComplete, showcaseMedia, showcasePreflight, showcaseServerIcon, showcaseTile, showcaseDir, showcaseFile, showcaseHover, showcaseJarDir, showcaseLint, showcaseProbejsComplete } from './showcase'
 import type { ChangelogType, PendingStep, Platform, ReleaseStatus, ServerPackUpload, UpdateType } from '../lib/api'
 
 // Add `?scenario=` to the URL to put the pack in one of the states we review the UI in.
@@ -18,6 +19,7 @@ type Scenario = keyof typeof scenarios
 const requested = new URLSearchParams(location.search).get('scenario')
 const scenario: Scenario = requested && requested in scenarios ? (requested as Scenario) : 'dirty'
 // `?accounts=2` signs in a second Minecraft account, and `?memory=low` makes each run warn that memory is short.
+// `?showcase` swaps in the files and editor answers the packraven site captures (see showcase.ts).
 const mockOptions = new URLSearchParams(location.search)
 
 type Fixtures = {
@@ -400,7 +402,9 @@ let installedMods: MockMod[] =
         ...(scenario === 'dirty'
           ? [{ path: 'mods/iris-neoforge-1.8.0.jar', projectId: 455508, fileId: 8600500, name: 'Iris Shaders', url: cfUrl('irisshaders'), logo: logo('I', '#6a3f8a'), releaseType: 'release', requires: [394468], newer: [] }]
           : []),
-        { path: 'mods/irons_spellbooks-1.21.1-3.4.0.jar', projectId: 855414, fileId: 8600000, name: "Iron's Spells 'n Spellbooks", url: cfUrl('irons-spells-n-spellbooks'), logo: logo('I', '#8a3f3f'), releaseType: 'release', requires: [313970], newer: [newer(8990000, 'irons_spellbooks-1.21.1-3.5.0-beta.2.jar', 'beta'), newer(8950001, 'irons_spellbooks-1.21.1-3.4.2.jar')] },
+        { path: 'mods/irons_spellbooks-1.21.1-3.4.0.jar', projectId: 855414, fileId: 8600000, name: "Iron's Spells 'n Spellbooks", url: cfUrl('irons-spells-n-spellbooks'), logo: logo('I', '#8a3f3f'), releaseType: 'release', requires: [], newer: [newer(8990000, 'irons_spellbooks-1.21.1-3.5.0-beta.2.jar', 'beta'), newer(8950001, 'irons_spellbooks-1.21.1-3.4.2.jar')] },
+        // A compat mod that needs both Apotheosis and Iron's, so disabling Placebo reaches it through Apotheosis.
+        { path: 'mods/irons_apothic_invaders_1.0.0.jar', projectId: 1137522, fileId: 8610000, name: "Iron's Apothic Invaders", url: cfUrl('irons-apothic-invaders'), logo: logo('I', '#5f3f7f'), releaseType: 'release', requires: [313970, 855414], newer: [] },
         { path: 'mods/jei-1.21.1-neoforge-19.21.0.247.jar', projectId: 238222, fileId: 8650000, name: 'Just Enough Items (JEI)', url: cfUrl('jei'), logo: logo('J', '#4a6a2a'), releaseType: 'release', requires: [], newer: [] },
         { path: 'mods/shouldersurfing-neoforge-4.5.0.jar', projectId: 243190, fileId: 8500000, name: 'Shoulder Surfing Reloaded', url: null, logo: logo('S', '#2a5a6a'), releaseType: 'release', requires: [], newer: [] },
         { path: 'mods/betterclouds-neoforge-1.3.2.jar.disabled', projectId: 438180, fileId: 8400000, name: 'Better Clouds', url: cfUrl('better-clouds'), logo: logo('B', '#5a7a9a'), releaseType: 'release', requires: [], newer: [newer(8800500, 'betterclouds-neoforge-1.3.4.jar')] },
@@ -506,7 +510,7 @@ const catalog: MockProject[] = [
   { projectId: 627557, name: 'Complementary Shaders - Reimagined', summary: 'Complementary with the classic looks.', authors: ['EminGT'], downloads: 32000000, updated: '2026-09-21T09:00:00Z', kind: 'shaderpacks', fileName: 'ComplementaryReimagined_r5.6.zip' },
 ]
 const colors = ['#7a4b2a', '#5b6b8a', '#3f6e4e', '#6a3f8a', '#8a3f3f', '#4a6a2a', '#2a5a6a', '#9a6a2a', '#2a4a7a']
-const projectLogo = (p: MockProject) => logo(p.name[0], colors[p.projectId % colors.length])
+const projectLogo = (p: MockProject) => logo(p.name[0], showcaseTile(p.projectId) ?? colors[p.projectId % colors.length])
 
 // The mock keeps CurseForge's numeric IDs inside and speaks the app's cf: and mr: keys at its edge.
 const fileOf = (request: { file?: string; project?: string }) =>
@@ -673,7 +677,7 @@ function splitArchive(path: string) {
 function listDir(path: string) {
   const inside = splitArchive(path)
   if (inside) {
-    return (jar[inside.inner] ?? []).map(([name, isDir]) => ({ name, path: `${path}/${name}`, isDir, size: 1024, ignored: false, archive: false, archived: true }))
+    return (showcaseJarDir(inside.archive, inside.inner) ?? jar[inside.inner] ?? []).map(([name, isDir]) => ({ name, path: `${path}/${name}`, isDir, size: 1024, ignored: false, archive: false, archived: true }))
   }
   const fallback: Record<string, MockEntry[]> = {
     mods: [{ name: 'example-mod.jar', path: 'mods/example-mod.jar', isDir: false, size: 40960, ignored: false }],
@@ -682,8 +686,9 @@ function listDir(path: string) {
       { name: 'latest.log', path: 'logs/latest.log', isDir: false, size: 4096, ignored: true },
     ],
   }
-  const listed = [...((fx.dirs[path] as MockEntry[] | undefined) ?? fallback[path] ?? [])]
-  if (path === '' && !listed.some((e) => e.name === 'huge-recipes.json')) listed.push({ name: 'huge-recipes.json', path: 'huge-recipes.json', isDir: false, size: 72e6, ignored: false })
+  const fixture = [...((fx.dirs[path] as MockEntry[] | undefined) ?? fallback[path] ?? [])]
+  const listed = showcaseDir(path, fixture) ?? fixture
+  if (path === '' && !showcase && !listed.some((e) => e.name === 'huge-recipes.json')) listed.push({ name: 'huge-recipes.json', path: 'huge-recipes.json', isDir: false, size: 72e6, ignored: false })
   if (path === '' && !listed.some((e) => e.name === 'README.md')) listed.push({ name: 'README.md', path: 'README.md', isDir: false, size: 2048, ignored: false })
   return listed.map((e) => ({ ...e, archive: !e.isDir && /\.(jar|zip)$/i.test(e.name), archived: false }))
 }
@@ -817,6 +822,8 @@ const sampleReadme = [
 ].join('\n')
 
 function readFile(path: string) {
+  const shown = showcaseFile(path)
+  if (shown) return shown
   const archived = !!splitArchive(path)?.inner
   if (path.endsWith('README.md')) return { text: sampleReadme, size: sampleReadme.length, unreadable: null, crlf: false, bom: false, archived, compressed: false, large: false }
   if (path.endsWith('.gz')) {
@@ -838,6 +845,8 @@ function readFile(path: string) {
 // Draws a 16 px texture, or for fire.png a strip of four frames, as a PNG data URL.
 // A small pixel-art landscape, drawn at 16px and scaled up the way a pack author's icon often is.
 function mockServerIcon() {
+  const shown = showcaseServerIcon()
+  if (shown) return shown
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = 64
   const context = canvas.getContext('2d')!
@@ -855,7 +864,7 @@ function mockServerIcon() {
 
 let serverIcon: string | null = scenario === 'empty' ? null : 'pending'
 let serverReadme = false
-let datapackProbed = false
+let datapackProbed = showcase
 let stopMockProbe: (() => void) | null = null
 
 // We fill the default template the app ships, the way the backend does, so the preview can't drift from it.
@@ -971,6 +980,8 @@ const composedAnnouncement = (version: string, images: string[]) => {
   return {
     payload: {
       username: pack.name,
+      // packraven leaves the webhook's own avatar alone, which only the site's captures need to show.
+      ...(showcase ? { avatar_url: logo('R', '#2f5f5a') } : {}),
       content: role ? `<@&${role}>` : '',
       allowed_mentions: { parse: [], roles: role ? [role] : [] },
       embeds,
@@ -1455,6 +1466,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   probejs_complete: (a) => {
     const text = String(a.text ?? '')
     const offset = Number(a.offset ?? 0)
+    const shown = showcaseProbejsComplete(text, offset)
+    if (shown) return shown
     const before = text.slice(0, offset)
     const strMatch = /['"]([^'"]*)$/.exec(before)
     if (strMatch) {
@@ -1535,6 +1548,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   datapack_lint: (a) => {
     const text = String(a.text ?? '')
+    const shown = showcaseLint(text)
+    if (shown) return shown
     const diags: { from: number; to: number; severity: 'error' | 'warning' | 'info'; message: string }[] = []
     const badCount = /"count"\s*:\s*(0|-\d+)/.exec(text)
     if (badCount) {
@@ -1550,6 +1565,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   datapack_complete: (a) => {
     const text = String(a.text ?? '')
     const offset = Number(a.offset ?? 0)
+    const shown = showcaseComplete(text, offset)
+    if (shown) return shown
     const before = text.slice(0, offset)
     const strMatch = /"([^"]*)$/.exec(before)
     if (strMatch) {
@@ -1568,6 +1585,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   datapack_hover: (a) => {
     const text = String(a.text ?? '')
     const offset = Number(a.offset ?? 0)
+    const shown = showcaseHover(text, offset)
+    if (shown) return shown
     const idx = text.indexOf('"result"')
     if (idx >= 0 && offset >= idx && offset <= idx + '"result"'.length) {
       return {
@@ -1705,11 +1724,12 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
       return blocked.length === 1 ? [`${blocked[0]} isn't on ${name}. Include it in the ${name} pack or leave it out, below.`] : [`${blocked.length} files aren't on ${name}. Include them in the ${name} pack or leave them out, below.`]
     }
     const modrinth = [...blockedOn('curseforge', 'CurseForge'), ...blockedOn('modrinth', 'Modrinth')]
+    const shown = showcasePreflight()
     return {
-      problems: [...(blocker ? [blocker] : []), ...preflight, ...modrinth],
+      problems: shown?.problems ?? [...(blocker ? [blocker] : []), ...preflight, ...modrinth],
       tagTaken,
-      warnings: scenario === 'dirty' ? ['betterclouds-neoforge-1.3.2.jar is disabled, so packraven leaves it out of the export.'] : [],
-      untested: scenario === 'dirty' ? { kind: 'changed', mods: 3, minecraft: false, loader: false } : scenario === 'empty' ? { kind: 'never' } : null,
+      warnings: shown?.warnings ?? (scenario === 'dirty' ? ['betterclouds-neoforge-1.3.2.jar is disabled, so packraven leaves it out of the export.'] : []),
+      untested: shown?.untested ?? (scenario === 'dirty' ? { kind: 'changed', mods: 3, minecraft: false, loader: false } : scenario === 'empty' ? { kind: 'never' } : null),
       client: { displayName: `${pack.name} {version}`, fileName: `${stem}.zip` },
       server: { displayName: 'Server Pack {version}', fileName: `${stem}-server.zip` },
       modrinthFile: `${stem}.mrpack`,
@@ -2140,7 +2160,7 @@ export function installMock() {
       return callbackId
     },
     unregisterCallback: () => {},
-    convertFileSrc: (path: string) => (/\.(png|jpe?g|gif|webp)$/i.test(path) ? mockImage(path) : path),
+    convertFileSrc: (path: string) => showcaseMedia(path) ?? (/\.(png|jpe?g|gif|webp)$/i.test(path) ? mockImage(path) : path),
     invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
       const handler = handlers[cmd]
       if (handler) return handler(args)

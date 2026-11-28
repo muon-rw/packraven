@@ -99,23 +99,13 @@ pub fn split_args(text: &str) -> Vec<String> {
     args
 }
 
-struct LauncherProfile {
-    java: Option<PathBuf>,
-    java_args: Option<String>,
-}
-
-fn launcher_profile(install: &Path, instance: &Path) -> LauncherProfile {
-    let profiles: Option<Value> = std::fs::read_to_string(install.join("launcher_profiles.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+fn launcher_profile_java(install: &Path, instance: &Path) -> Option<PathBuf> {
+    let profiles: Value = std::fs::read_to_string(install.join("launcher_profiles.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
     let wanted = instance.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    let profile = profiles.as_ref().and_then(|p| p.get("profiles")).and_then(Value::as_object).and_then(|all| {
-        all.values().find(|p| {
-            p.get("gameDir").and_then(Value::as_str).is_some_and(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase() == wanted)
-        })
-    });
-    LauncherProfile {
-        java: profile.and_then(|p| p.get("javaDir")).and_then(Value::as_str).map(PathBuf::from),
-        java_args: profile.and_then(|p| p.get("javaArgs")).and_then(Value::as_str).map(String::from),
-    }
+    let profile = profiles.get("profiles")?.as_object()?.values().find(|p| {
+        p.get("gameDir").and_then(Value::as_str).is_some_and(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase() == wanted)
+    })?;
+    profile.get("javaDir").and_then(Value::as_str).map(PathBuf::from)
 }
 
 fn console_java(path: PathBuf) -> PathBuf {
@@ -136,7 +126,7 @@ pub fn app_java(settings: &Settings) -> Result<PathBuf> {
     if let Some(java) = settings.java_by_major.get(&major) {
         return Ok(java.clone());
     }
-    if let Some(java) = launcher_profile(&settings.install_dir, &settings.instance_dir).java.filter(|p| p.exists()) {
+    if let Some(java) = launcher_profile_java(&settings.install_dir, &settings.instance_dir).filter(|p| p.exists()) {
         return Ok(console_java(java));
     }
     let platform = if cfg!(windows) { "windows-x64" } else if cfg!(target_arch = "aarch64") { "mac-os-arm64" } else { "mac-os" };
@@ -254,18 +244,77 @@ mod tests {
         assert!(!ignores_version_jar(&other_ignore, "neoforge-21.1.266", &features));
         assert!(!ignores_version_jar(&fabric, "fabric-loader-0.20.1-1.21.1", &features));
     }
-}
 
-// A CurseForge profile's own Java arguments replace our memory setting, as they do when CurseForge launches it.
-fn memory_args(java_args: Option<String>, pack: &Pack) -> Vec<String> {
-    match java_args {
-        Some(java_args) => split_args(&java_args),
-        None => vec![format!("-Xmx{}", pack.config.test.client_memory)],
+    #[test]
+    fn client_launch_ignores_stale_curseforge_launcher_profile_args() {
+        let root = std::env::temp_dir().join(format!("packraven-launch-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("Install");
+        let instance = root.join("Instances").join("Pack");
+        let version_dir = install.join("versions").join("neoforge-21.1.251");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::write(
+            version_dir.join("neoforge-21.1.251.json"),
+            json!({
+                "id": "neoforge-21.1.251",
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 },
+                "libraries": [],
+                "arguments": {
+                    "jvm": ["-DlibraryDirectory=${library_directory}"],
+                    "game": ["--gameDir", "${game_directory}"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            instance.join("minecraftinstance.json"),
+            json!({
+                "name": "Pack",
+                "gameVersion": "1.21.1",
+                "baseModLoader": { "name": "neoforge-21.1.251" },
+                "installedAddons": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            install.join("launcher_profiles.json"),
+            json!({
+                "profiles": {
+                    "Pack": {
+                        "gameDir": instance.to_string_lossy(),
+                        "javaArgs": "-Xmx4096m -Xlog:gc*:file=logs/gc.log -Dminecraft.applet.TargetDirectory=\"C:\\old\""
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut settings = Settings { install_dir: install, instance_dir: instance.clone(), ..Settings::default() };
+        settings.set_pack_java(&instance, Some(PathBuf::from("java")));
+        settings.run_args.client_jvm_args = vec!["-XX:SoftRefLRUPolicyMSPerMB=20".into()];
+        let pack = Pack { dir: instance.clone(), config: Default::default(), lock: Default::default() };
+        let player = Player { name: "Alex".into(), uuid: "0".into(), access_token: "token".into() };
+        let second_dir = root.join("second-client");
+        let launch = client(&settings, &pack, &player, None, &second_dir, &root.join("natives")).unwrap();
+        let heap = client_heap_args(&settings, &pack);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(heap, vec!["-Xmx8G", "-XX:SoftRefLRUPolicyMSPerMB=20"]);
+        assert!(launch.args.contains(&"-Xmx8G".to_string()));
+        assert!(launch.args.contains(&"-XX:SoftRefLRUPolicyMSPerMB=20".to_string()));
+        assert!(!launch.args.iter().any(|arg| arg.contains("gc.log")));
+        assert!(!launch.args.iter().any(|arg| arg.contains("TargetDirectory")));
+        assert!(!launch.args.contains(&"-Xmx4096m".to_string()));
     }
 }
 
 pub fn client_heap_args(settings: &Settings, pack: &Pack) -> Vec<String> {
-    let mut args = memory_args(launcher_profile(&settings.install_dir, &settings.instance_dir).java_args, pack);
+    let mut args = vec![format!("-Xmx{}", pack.config.test.client_memory)];
     args.extend(settings.combined_run_args(&settings.instance_dir).client_jvm());
     args
 }
@@ -342,14 +391,13 @@ pub fn client(settings: &Settings, pack: &Pack, player: &Player, server: Option<
         }
     };
 
-    let profile = launcher_profile(install, &settings.instance_dir);
     let run_args = settings.combined_run_args(&settings.instance_dir);
     let mut args: Vec<String> = Vec::new();
     collect("jvm", &mut args);
     if crate::java::needs_java4shell_flag(required_java(settings).1) {
         args.push(crate::java::JAVA4SHELL_FLAG.into());
     }
-    args.extend(memory_args(profile.java_args, pack));
+    args.push(format!("-Xmx{}", pack.config.test.client_memory));
     args.extend(run_args.client_jvm());
     if let Some(logging) = parent.pointer("/logging/client") {
         let file = logging.pointer("/file/id").and_then(Value::as_str).unwrap_or_default();

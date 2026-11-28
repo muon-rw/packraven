@@ -369,6 +369,8 @@ pub async fn run_server(
     log: Log,
 ) -> Result<String> {
     remind_to_update(java.clone(), log.clone());
+    // Java exits on startup if a flag like -Xlog:gc*:file=logs/gc.log points into a missing logs/ folder.
+    std::fs::create_dir_all(test_dir.join("logs"))?;
     let (extra_jvm, extra) = (run_args.server_jvm(), run_args.server());
     log_extra_args(&log, &extra_jvm, &extra);
     let mut command = Command::new(&java);
@@ -410,6 +412,8 @@ pub async fn run_client(app: AppHandle, run: Arc<TestRun>, settings: &Settings, 
     }
     let address = join.then(|| format!("{TEST_SERVER_IP}:{}", pack.config.test.port));
     std::fs::create_dir_all(&dirs.natives)?;
+    // Java exits on startup if a flag like -Xlog:gc*:file=logs/gc.log points into a missing logs/ folder.
+    std::fs::create_dir_all(dirs.game.join("logs"))?;
     let launch = launch::client(settings, pack, &player, address.as_deref(), &dirs.game, &dirs.natives)?;
     let target = address.as_deref().map_or_else(|| "to the title screen".to_string(), |a| format!("joining {a}"));
     log.info(format!("Launching {} as {}, {target}", pack.lock.loader()?, player.name));

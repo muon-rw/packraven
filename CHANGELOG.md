@@ -2,6 +2,10 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Changed
+- Create logs folder in cloned test runs before starting
+
 ## [0.7.6] - 2026-11-25
 ### Fixed
 - A noticeable app-wide lag spike (~.1-.5s) every 30s, if you had a lot of modpacks set up in packraven

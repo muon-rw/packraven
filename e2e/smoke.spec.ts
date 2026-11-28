@@ -75,7 +75,7 @@ test('installed mods can be sorted, filtered, expanded and changed', async ({ pa
   await page.keyboard.press('Escape')
 
   page.once('dialog', (dialog) => {
-    expect(dialog.message()).toContain("Apotheosis and Iron's Spells 'n Spellbooks require Placebo, directly or through another mod")
+    expect(dialog.message()).toContain("Apotheosis and Iron's Apothic Invaders require Placebo, directly or through another mod")
     dialog.accept()
   })
   await page.getByRole('button', { name: 'Remove Placebo' }).click()
@@ -124,7 +124,7 @@ test('mods can be found on CurseForge and installed with their dependencies', as
 
   await expect(page.getByRole('status').filter({ hasText: "Installed Create: Steam 'n' Rails. Added Create and Flywheel as required." })).toBeVisible()
   await expect(page.getByRole('button', { name: /^Install / })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: /^Back to installed/ })).toContainText('13')
+  await expect(page.getByRole('button', { name: /^Back to installed/ })).toContainText('14')
 })
 
 test('mods can be added from Modrinth, and Escape goes back to the installed list', async ({ page }) => {
@@ -251,10 +251,10 @@ test('disabling a mod others need offers to disable them too', async ({ page }) 
 
   await placebo.click()
   const dialog = page.getByRole('dialog', { name: 'Disable Placebo' })
-  await expect(dialog.getByRole('list', { name: 'Mods that require Placebo' }).getByRole('listitem')).toHaveText(['Apotheosis', "Iron's Spells 'n Spellbooks"])
+  await expect(dialog.getByRole('list', { name: 'Mods that require Placebo' }).getByRole('listitem')).toHaveText(['Apotheosis', "Iron's Apothic Invaders"])
   await expect(dialog.getByRole('checkbox')).toBeChecked()
   await dialog.getByRole('button', { name: 'Disable 3 files' }).click()
-  for (const name of ['Placebo', 'Apotheosis', "Iron's Spells 'n Spellbooks"]) {
+  for (const name of ['Placebo', 'Apotheosis', "Iron's Apothic Invaders"]) {
     await expect(page.getByRole('switch', { name: `Enable ${name}` })).toHaveAttribute('aria-checked', 'false')
   }
 
@@ -264,7 +264,7 @@ test('disabling a mod others need offers to disable them too', async ({ page }) 
   await expect(page.getByRole('switch', { name: 'Enable Apotheosis' })).toHaveAttribute('aria-checked', 'false')
 
   await page.getByRole('switch', { name: 'Enable Apotheosis' }).click()
-  await page.getByRole('switch', { name: "Enable Iron's Spells 'n Spellbooks" }).click()
+  await page.getByRole('switch', { name: "Enable Iron's Apothic Invaders" }).click()
   await placebo.click()
   await dialog.getByRole('checkbox').uncheck()
   await dialog.getByRole('button', { name: 'Disable Placebo only' }).click()

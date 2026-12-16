@@ -53,14 +53,21 @@ struct InstanceLocks {
 #[derive(Deserialize)]
 struct InstalledAddonLock {
     #[serde(rename = "addonID")]
-    addon_id: Option<u64>,
-    #[serde(rename = "isLocked", default)]
-    is_locked: bool,
+    addon_id: Option<i64>,
+    #[serde(rename = "isLocked")]
+    is_locked: Option<bool>,
 }
 
 fn locked_addons(instance: &str) -> Option<BTreeSet<u64>> {
     let instance: InstanceLocks = serde_json::from_str(instance.trim_start_matches('\u{feff}')).ok()?;
-    Some(instance.installed_addons?.into_iter().filter(|addon| addon.is_locked).filter_map(|addon| addon.addon_id).collect())
+    Some(
+        instance
+            .installed_addons?
+            .into_iter()
+            .filter(|addon| addon.is_locked == Some(true))
+            .filter_map(|addon| addon.addon_id.and_then(|id| u64::try_from(id).ok()).filter(|&id| id > 0))
+            .collect(),
+    )
 }
 
 type FileStamp = (u64, Option<SystemTime>);
@@ -273,5 +280,11 @@ mod tests {
         assert!(!detected, "a no-op sync skips process detection and database I/O");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ignores_unmatched_addons_and_null_lock_flags() {
+        let json = r#"{"installedAddons":[{"addonID":-1,"isLocked":true},{"addonID":12,"isLocked":null},{"addonID":7,"isLocked":true}]}"#;
+        assert_eq!(locked_addons(json), Some(BTreeSet::from([7])));
     }
 }

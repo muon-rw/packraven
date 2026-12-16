@@ -2,6 +2,10 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.8]
+### Fixed
+- Packs with mods that CurseForge flagged addonId `-1` (not available) being undetectable by setup, ever since the performance changes in 0.6.1
+
 ## [0.7.7] - 2026-12-16
 ### Changed
 - Improved responsiveness of file approval detection for server packs or when uploads took a very long time

@@ -2,7 +2,7 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.7]
+## [0.7.7] - 2026-12-16
 ### Changed
 - Improved responsiveness of file approval detection for server packs or when uploads took a very long time
 - Create logs folder in cloned test runs before starting
@@ -405,7 +405,8 @@ We record notable changes to packraven here. The format follows [Keep a Changelo
 - Mod updates skip jars Minecraft is currently holding open instead of stopping partway
 - Failed downloads will retry up to three times
 
-[Unreleased]: https://github.com/muon-rw/packraven/compare/v0.7.6...HEAD
+[Unreleased]: https://github.com/muon-rw/packraven/compare/v0.7.7...HEAD
+[0.7.7]: https://github.com/muon-rw/packraven/compare/v0.7.6...v0.7.7
 [0.7.6]: https://github.com/muon-rw/packraven/compare/v0.7.5...v0.7.6
 [0.7.5]: https://github.com/muon-rw/packraven/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/muon-rw/packraven/compare/v0.7.3...v0.7.4

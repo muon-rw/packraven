@@ -354,8 +354,8 @@ pub enum Listing {
     Held,
 }
 
-async fn curseforge_file_listing(project_id: u64, file_id: u64, recent: bool) -> Listing {
-    match curseforge::file(project_id, file_id).await {
+fn lookup_listing(lookup: Result<Option<curseforge::CfFile>>, recent: bool) -> Listing {
+    match lookup {
         Ok(Some(file)) => match curseforge::file_state(file.file_status) {
             FileState::Approved => Listing::Public,
             FileState::Processing | FileState::InReview => Listing::Pending,
@@ -372,14 +372,16 @@ async fn curseforge_file_listing(project_id: u64, file_id: u64, recent: bool) ->
 pub async fn listing(release: &Release) -> Listing {
     let recent = release.uploaded_to_curseforge_recently();
     let on_curseforge = match &release.curseforge {
-        Some(published) => {
-            let client = curseforge_file_listing(published.project_id, published.file_id, recent).await;
-            let server = match published.server_file_id {
-                Some(server_id) => curseforge_file_listing(published.project_id, server_id, recent).await,
-                None => Listing::Public,
-            };
-            client.max(server)
-        }
+        Some(published) => match published.server_file_id {
+            Some(server_id) => {
+                let (client, server) = tokio::join!(
+                    curseforge::release_file(published.project_id, published.file_id, false, published.client_approved),
+                    curseforge::release_file(published.project_id, server_id, false, published.server_approved),
+                );
+                lookup_listing(client, recent).max(lookup_listing(server, recent))
+            }
+            None => lookup_listing(curseforge::release_file(published.project_id, published.file_id, false, published.client_approved).await, recent),
+        },
         None => Listing::Public,
     };
     let on_modrinth = match &release.modrinth {

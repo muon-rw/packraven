@@ -182,6 +182,19 @@
   let checkerRepo = $derived(updateChecker?.kind === 'github' ? updateChecker.repo : null)
   let showUpdateChecker = $derived(!!checkerRepo || visibleReleases.some((r) => r.updateChecker))
   let columns = $derived(2 + (showCurseforge ? 1 : 0) + (showModrinth ? 1 : 0) + (showUpdateChecker ? 1 : 0))
+  const PENDING_POLL_MS = 30_000
+  let anyPending = $derived(
+    recentReleases.some((r) => {
+      const cf = r.curseforge
+      if (!cf) return false
+      const clientPending = cf.state === 'processing' || cf.state === 'inReview'
+      const serverPending =
+        cf.serverState === 'processing' ||
+        cf.serverState === 'inReview' ||
+        (!r.serverPackMissing && cf.serverState === null && cf.serverStatus === 'Uploaded by you')
+      return clientPending || serverPending
+    }),
+  )
 
   onMount(() => {
     loadReleases()
@@ -192,10 +205,22 @@
       defaultUpdateType = c.update_checker.update_type
     }, () => {})
     api.updateCheckerSetup().then((setup) => (updateChecker = setup), () => (updateChecker = null))
-    const unlisten = [listen('release-announced', () => loadReleases(false)), listen('release-update-checker', () => loadReleases(false))]
+    const unlisten = [
+      listen('release-announced', () => loadReleases({ includeOlder: false, quiet: true })),
+      listen('release-update-checker', () => loadReleases({ includeOlder: false, quiet: true })),
+      listen('release-status-changed', () => loadReleases({ includeOlder: false, quiet: true })),
+    ]
     return () => {
       for (const stop of unlisten) stop.then((stop) => stop())
     }
+  })
+
+  $effect(() => {
+    if (!anyPending) return
+    const timer = setInterval(() => {
+      if (!loading && !loadingOlder) loadReleases({ includeOlder: false, quiet: true })
+    }, PENDING_POLL_MS)
+    return () => clearInterval(timer)
   })
 
   // Retrying a Modrinth upload or replacing a file runs as a publish job, so we hear how it went the same way.
@@ -267,7 +292,7 @@
     const key = `${release.version}:${file}`
     checking = key
     replaceErrors = { ...replaceErrors, [key]: '' }
-    await loadReleases()
+    await loadReleases({ fresh: true })
     checking = null
     const still = releases.find((r) => r.version === release.version)
     const found = still && fileProblems(still).find((p) => p.file === file)
@@ -344,11 +369,19 @@
     const { curseforge, modrinth } = release
     const problems = fileProblems(release)
     const clientProblem = problems.some((p) => p.file === 'client')
+    const serverProblem = problems.some((p) => p.file === 'server')
+    const serverPending =
+      !!curseforge &&
+      !release.serverPackMissing &&
+      !clientProblem &&
+      !serverProblem &&
+      (fileTone(curseforge.serverState) === 'pending' || (curseforge.serverState === null && curseforge.serverStatus === 'Uploaded by you'))
     return [
       curseforge && fileTone(curseforge.state) !== 'ok' ? `CurseForge still lists the file as "${curseforge.status}"` : null,
       release.serverPackMissing && !clientProblem ? "its server pack isn't on CurseForge yet" : null,
       curseforge && !release.serverPackMissing && !clientProblem && curseforge.serverPackLinked === false ? "its server pack isn't tagged on CurseForge yet" : null,
-      curseforge && problems.some((p) => p.file === 'server') ? 'CurseForge has a problem with its server pack' : null,
+      serverProblem ? 'CurseForge has a problem with its server pack' : null,
+      serverPending ? (curseforge!.serverState === null ? "its server pack isn't approved on CurseForge yet" : `CurseForge still lists its server pack as "${curseforge!.serverStatus}"`) : null,
       release.modrinthMissing ? "it isn't on Modrinth yet" : null,
       modrinth && statusTone(modrinth.status) !== 'ok' ? `Modrinth lists it as "${modrinth.status}"` : null,
     ].filter((reason) => reason !== null)
@@ -410,14 +443,17 @@
     }
   }
 
-  async function loadReleases(includeOlder = olderOpen) {
+  async function loadReleases({ includeOlder = olderOpen, fresh = false, quiet = false }: { includeOlder?: boolean; fresh?: boolean; quiet?: boolean } = {}) {
+    if (quiet && (loading || loadingOlder)) return
     const generation = ++loadGeneration
     const fetchAll = includeOlder && olderOpen
-    loading = true
-    loadingOlder = false
-    olderError = null
+    if (!quiet) {
+      loading = true
+      loadingOlder = false
+      olderError = null
+    }
     try {
-      const page = await api.releases(0, fetchAll ? undefined : RECENT_LIMIT)
+      const page = await api.releases(0, fetchAll ? undefined : RECENT_LIMIT, fresh)
       if (generation !== loadGeneration) return
       if (fetchAll) {
         recentReleases = page.releases.slice(0, RECENT_LIMIT)
@@ -439,9 +475,9 @@
       releasesError = null
     } catch (e) {
       if (generation !== loadGeneration) return
-      releasesError = `Couldn't load releases: ${errorText(e)}`
+      if (!quiet) releasesError = `Couldn't load releases: ${errorText(e)}`
     } finally {
-      if (generation === loadGeneration) loading = false
+      if (!quiet && generation === loadGeneration) loading = false
     }
   }
 
@@ -478,7 +514,7 @@
   }
 
   async function markedReleaseUploaded(version: string, fileId: number | null) {
-    await loadReleases()
+    await loadReleases({ fresh: true })
     replaced = {
       text: fileId !== null ? `Tracking the ${version} server pack on CurseForge.` : `Recorded that you uploaded the ${version} server pack.`,
       serverPage: null,
@@ -560,7 +596,7 @@
     </div>
     <div class="actions">
       <button class="ghost settings" onclick={() => { packSettingsView.tab = 'discord'; nav.anchor = 'discord-title'; onsettings() }}>Discord settings</button>
-      <button class:busy={loading} disabled={loading} onclick={() => loadReleases()}>{loading ? 'Checking' : 'Refresh'}</button>
+      <button class:busy={loading} disabled={loading} onclick={() => loadReleases({ includeOlder: olderOpen, fresh: true })}>{loading ? 'Checking' : 'Refresh'}</button>
     </div>
   </header>
 

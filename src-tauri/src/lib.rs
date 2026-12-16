@@ -204,9 +204,9 @@ pub fn run() {
             });
             if !scripted_instance {
                 presence::start();
+                announcer::start(app.handle().clone());
             }
             app.state::<AppState>().rewatch(app.handle());
-            announcer::start(app.handle().clone());
             app.manage(self_update::SelfUpdate::default());
             self_update::start(app.handle().clone());
             mcdoc::start_refresh_loop(app.handle().clone());

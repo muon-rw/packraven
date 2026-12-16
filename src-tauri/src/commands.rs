@@ -1239,9 +1239,9 @@ pub async fn release_attention(state: State<'_, AppState>, version: String) -> C
     let Some(release) = publish::load_releases(&state.pack_data().join("releases.json")).into_iter().find(|r| r.version == version) else { return Ok(None) };
     let recent = release.uploaded_to_curseforge_recently();
     let Some(published) = release.curseforge else { return Ok(None) };
-    for (file, id) in [("client", Some(published.file_id)), ("server", published.server_file_id)] {
+    for (file, id, approved) in [("client", Some(published.file_id), published.client_approved), ("server", published.server_file_id, published.server_approved)] {
         let Some(id) = id else { continue };
-        let (_, found) = describe_file(&curseforge::file(published.project_id, id).await, recent);
+        let (_, found) = describe_file(&curseforge::release_file(published.project_id, id, false, approved).await, recent);
         if let Some(found) = found.filter(|s| s.needs_you()) {
             return Ok(Some(Attention { file, state: found }));
         }
@@ -1274,30 +1274,45 @@ pub struct ReleasesPage {
     total: usize,
 }
 
-async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut release: publish::Release) -> (ReleaseStatus, Option<(String, u64)>) {
+struct ReleaseUpdates {
+    version: String,
+    adopted_server_id: Option<u64>,
+    client_approved: bool,
+    server_approved: bool,
+}
+
+async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut release: publish::Release, fresh: bool) -> (ReleaseStatus, Option<ReleaseUpdates>) {
     let cf_release = release.curseforge.clone();
     let mr_release = release.modrinth.clone();
     let recent = release.uploaded_to_curseforge_recently();
 
     let cf_fut = async {
-        let Some(published) = cf_release else { return (None, None) };
+        let Some(published) = cf_release else { return (None, None, false, false) };
+        let client_fut = curseforge::release_file(published.project_id, published.file_id, fresh, published.client_approved);
         let (file_lookup, pre_server_lookup) = match published.server_file_id {
             Some(id) => {
-                let (client, server) = tokio::join!(curseforge::file(published.project_id, published.file_id), curseforge::file(published.project_id, id));
+                let (client, server) = tokio::join!(client_fut, curseforge::release_file(published.project_id, id, fresh, published.server_approved));
                 (client, Some(server))
             }
-            None => (curseforge::file(published.project_id, published.file_id).await, None),
+            None => (client_fut.await, None),
         };
         let file = file_lookup.as_ref().ok().cloned().flatten();
-        let linked_server = file.as_ref().and_then(|f| f.server_pack_file_id);
+        let mut linked_server = file.as_ref().and_then(|f| f.server_pack_file_id);
         let mut adopted_id = None;
         let mut server_file_id = published.server_file_id;
         let mut server_lookup = pre_server_lookup;
+        if server_file_id.is_none()
+            && linked_server.is_none()
+            && published.server_pack_uploaded_by_you
+            && file.as_ref().is_some_and(|f| curseforge::file_state(f.file_status) == curseforge::FileState::Approved)
+        {
+            linked_server = curseforge::web_server_pack_id(published.project_id, published.file_id).await;
+        }
         // A server pack you uploaded yourself shows up as the client pack's server pack once CurseForge makes the client pack public.
         if let (None, Some(id)) = (server_file_id, linked_server) {
             adopted_id = Some(id);
             server_file_id = Some(id);
-            server_lookup = Some(curseforge::file(published.project_id, id).await);
+            server_lookup = Some(curseforge::release_file(published.project_id, id, fresh, false).await);
         }
         let (status, state) = describe_file(&file_lookup, recent);
         let (server_status, server_state) = match (&server_lookup, published.server_pack_uploaded_by_you) {
@@ -1305,6 +1320,8 @@ async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut re
             (None, true) => ("Uploaded by you".into(), None),
             (None, false) => ("Not uploaded".into(), None),
         };
+        let client_newly_approved = !published.client_approved && state == Some(curseforge::FileState::Approved);
+        let server_newly_approved = !published.server_approved && server_state == Some(curseforge::FileState::Approved);
         let server_file = server_lookup.as_ref().and_then(|l| l.as_ref().ok()).and_then(Option::as_ref);
         let uploaded = |lookup: Option<&Result<Option<curseforge::CfFile>>>| lookup.and_then(|l| l.as_ref().ok()).and_then(Option::as_ref).map(|f| f.file_date.clone()).filter(|d| !d.is_empty());
         let cf_status = CurseforgeStatus {
@@ -1322,7 +1339,7 @@ async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut re
             page: curseforge::file_page(published.project_id, published.file_id),
             server_page: server_file_id.map(|id| curseforge::file_page(published.project_id, id)),
         };
-        (Some(cf_status), adopted_id)
+        (Some(cf_status), adopted_id, client_newly_approved, server_newly_approved)
     };
 
     let mr_fut = async {
@@ -1335,10 +1352,15 @@ async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut re
         Some(ModrinthStatus { status, url: format!("https://modrinth.com/project/{}/version/{}", published.project_id, published.version_id) })
     };
 
-    let ((curseforge, adopted_id), modrinth) = tokio::join!(cf_fut, mr_fut);
-    let adopted = adopted_id.map(|id| {
+    let ((curseforge, adopted_id, client_approved, server_approved), modrinth) = tokio::join!(cf_fut, mr_fut);
+    if let Some(id) = adopted_id {
         publish::adopt_server_pack(&mut release, id);
-        (release.version.clone(), id)
+    }
+    let updates = (adopted_id.is_some() || client_approved || server_approved).then(|| ReleaseUpdates {
+        version: release.version.clone(),
+        adopted_server_id: adopted_id,
+        client_approved,
+        server_approved,
     });
 
     let status = ReleaseStatus {
@@ -1357,34 +1379,58 @@ async fn release_status(pack: Option<&Pack>, pack_data: &std::path::Path, mut re
         curseforge,
         modrinth,
     };
-    (status, adopted)
+    (status, updates)
 }
 
 #[tauri::command]
-pub async fn releases(state: State<'_, AppState>, offset: Option<usize>, limit: Option<usize>) -> CmdResult<ReleasesPage> {
+pub async fn releases(state: State<'_, AppState>, offset: Option<usize>, limit: Option<usize>, fresh: Option<bool>) -> CmdResult<ReleasesPage> {
+    let settings = state.settings();
+    let has_webhook = settings.webhook(&settings.instance_dir).is_some();
     let pack = state.pack().ok();
     let pack_data = state.pack_data();
+    let fresh = fresh.unwrap_or(false);
     let releases_path = pack_data.join("releases.json");
     let stored = publish::load_releases(&releases_path);
     let total = stored.len();
     let slice: Vec<publish::Release> = stored.into_iter().rev().skip(offset.unwrap_or(0)).take(limit.unwrap_or(total)).collect();
-    let outcomes: Vec<_> = stream::iter(slice).map(|release| release_status(pack.as_ref(), &pack_data, release)).buffered(8).collect().await;
+    let outcomes: Vec<_> = stream::iter(slice).map(|release| release_status(pack.as_ref(), &pack_data, release, fresh)).buffered(8).collect().await;
     let mut result = Vec::with_capacity(outcomes.len());
-    let mut adopted = Vec::new();
-    for (status, maybe_adopted) in outcomes {
+    let mut updates = Vec::new();
+    let mut wake_announcer = false;
+    for (status, maybe_updates) in outcomes {
+        let awaits_action = (has_webhook && status.announce && status.announced_at.is_none())
+            || status.update_checker.as_ref().is_some_and(|e| e.added_at.is_none() && e.error.is_none());
+        let cf_ready = status.curseforge.as_ref().is_none_or(|c| {
+            c.state == Some(curseforge::FileState::Approved) && (c.server_page.is_none() || c.server_state == Some(curseforge::FileState::Approved))
+        });
+        if awaits_action && (fresh || (status.server_pack_missing.is_none() && status.modrinth_missing.is_none() && cf_ready)) {
+            wake_announcer = true;
+        }
         result.push(status);
-        if let Some(pair) = maybe_adopted {
-            adopted.push(pair);
+        if let Some(update) = maybe_updates {
+            if update.adopted_server_id.is_some() {
+                wake_announcer = true;
+            }
+            updates.push(update);
         }
     }
-    if !adopted.is_empty() {
+    if !updates.is_empty() {
         let mut current = publish::load_releases(&releases_path);
-        for (version, id) in adopted {
-            if let Some(release) = current.iter_mut().find(|r| r.version == version) {
-                publish::adopt_server_pack(release, id);
+        for update in updates {
+            if let Some(release) = current.iter_mut().find(|r| r.version == update.version) {
+                if let Some(id) = update.adopted_server_id {
+                    publish::adopt_server_pack(release, id);
+                }
+                if let Some(cf) = release.curseforge.as_mut() {
+                    cf.client_approved |= update.client_approved;
+                    cf.server_approved |= update.server_approved;
+                }
             }
         }
         publish::save_releases(&releases_path, &current).map_err(err)?;
+    }
+    if wake_announcer {
+        crate::announcer::check_soon();
     }
     Ok(ReleasesPage { releases: result, total })
 }

@@ -1019,7 +1019,7 @@ export const api = {
   kubejsContext: () => invoke<KubejsContext>('kubejs_context'),
   killProcess: (which: 'server' | 'client' | 'second-client') => invoke<void>('kill_process', { which }),
   publish: (options: { version: string; message: string; push: boolean; client: UploadNames; server: UploadNames; updateChecker: UpdateType | null; announcementImages: string[] }) => invoke<void>('publish', { options }),
-  releases: (offset?: number, limit?: number) => invoke<ReleasesPage>('releases', { offset: offset ?? null, limit: limit ?? null }),
+  releases: (offset?: number, limit?: number, fresh?: boolean) => invoke<ReleasesPage>('releases', { offset: offset ?? null, limit: limit ?? null, fresh: fresh ?? null }),
   outputDir: () => invoke<string>('output_dir'),
 }
 

@@ -2,8 +2,9 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.7]
 ### Changed
+- Improved responsiveness of file approval detection for server packs or when uploads took a very long time
 - Create logs folder in cloned test runs before starting
 
 ## [0.7.6] - 2026-11-25

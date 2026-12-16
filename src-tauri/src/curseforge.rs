@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use crate::jobs::Log;
 use crate::pack::ModLoader;
 
 const CORE_API: &str = "https://api.curseforge.com/v1";
+const WEB_API: &str = "https://www.curseforge.com/api/v1";
 const UPLOAD_API: &str = "https://minecraft.curseforge.com/api";
 const MINECRAFT_GAME_ID: u64 = 432;
 
@@ -283,19 +285,180 @@ pub async fn fingerprint_matches(fingerprints: &[u32]) -> Result<Vec<Fingerprint
 
 // CloudFront caches api.curseforge.com responses per User-Agent and ignores query strings and
 // Cache-Control, so the status packraven saw right after an upload kept coming back for many minutes.
-// We change the User-Agent every 30 seconds, which keeps a status that fresh while lookups within
-// the same 30 seconds still come from the cache.
+// We change the User-Agent every 30 seconds for background checks, and use a unique User-Agent when
+// you ask to refresh so a manual refresh never gets a cached response from a recent poll.
 const FILE_STATUS_FRESHNESS_SECS: i64 = 30;
+const APPROVED_STATUS: u32 = 4;
+static REFRESH_COUNTER: AtomicU64 = AtomicU64::new(0);
+// CurseForge's Core API origin nodes hold independent caches, so once a file is approved a later
+// poll can still hit a stale node returning Processing or ScanningForMalware.
+static APPROVED_FILES: LazyLock<Mutex<HashSet<(u64, u64)>>> = LazyLock::new(Mutex::default);
 
-pub async fn file(project_id: u64, file_id: u64) -> Result<Option<CfFile>> {
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WebFile {
+    pub id: u64,
+    pub status: u32,
+    #[serde(default)]
+    pub date_created: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub has_server_pack: bool,
+    #[serde(default)]
+    pub additional_server_pack_files_count: u32,
+}
+
+async fn file_lookup(project_id: u64, file_id: u64, fresh: bool) -> Result<Option<CfFile>> {
     let key = core_key().context(NO_CORE_KEY)?;
-    let user_agent = format!("{USER_AGENT} (status {})", chrono::Utc::now().timestamp() / FILE_STATUS_FRESHNESS_SECS);
+    let user_agent = if fresh {
+        format!("{USER_AGENT} (refresh {} {})", chrono::Utc::now().timestamp(), REFRESH_COUNTER.fetch_add(1, Ordering::Relaxed))
+    } else {
+        format!("{USER_AGENT} (status {})", chrono::Utc::now().timestamp() / FILE_STATUS_FRESHNESS_SECS)
+    };
     let request = CLIENT.get(format!("{CORE_API}/mods/{project_id}/files/{file_id}")).header("x-api-key", key).header(reqwest::header::USER_AGENT, user_agent);
     let response = async { anyhow::Ok(request.send().await?.error_for_status()?.json::<Value>().await?["data"].take()) };
     match response.await {
         Ok(data) => Ok(Some(serde_json::from_value(data)?)),
         Err(error) if error.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).is_some_and(|s| s.as_u16() == 404) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+pub async fn file_fresh(project_id: u64, file_id: u64) -> Result<Option<CfFile>> {
+    file_lookup(project_id, file_id, true).await
+}
+
+async fn web_file(project_id: u64, file_id: u64) -> Result<Option<WebFile>> {
+    let response = CLIENT.get(format!("{WEB_API}/mods/{project_id}/files/{file_id}")).send().await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let mut body: Value = response.error_for_status()?.json().await?;
+    let data = body["data"].take();
+    if data.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(data)?))
+}
+
+async fn web_additional_files(project_id: u64, parent_file_id: u64) -> Result<Vec<WebFile>> {
+    let mut body: Value = CLIENT.get(format!("{WEB_API}/mods/{project_id}/files/{parent_file_id}/additional-files")).send().await?.error_for_status()?.json().await?;
+    let data = body["data"].take();
+    if data.is_null() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value(data)?)
+}
+
+fn is_pre_approval(status: u32) -> bool {
+    matches!(file_state(status), FileState::Processing | FileState::InReview | FileState::Other)
+}
+
+fn should_check_web(core: &Result<Option<CfFile>>, already_approved: bool) -> bool {
+    match core {
+        // Once we already know the file was approved, a pre-approval stage from Core API is just a
+        // stale origin node, so we clamp it without making an extra request to www.curseforge.com.
+        Ok(Some(file)) => !already_approved && is_pre_approval(file.file_status),
+        Ok(None) | Err(_) => true,
+    }
+}
+
+fn merge_web_file(project_id: u64, core: Result<Option<CfFile>>, web: Option<WebFile>) -> Result<Option<CfFile>> {
+    let Some(web) = web else { return core };
+    match core {
+        Ok(Some(mut file)) => {
+            let web_state = file_state(web.status);
+            if web_state == FileState::Approved || (is_pre_approval(file.file_status) && !matches!(web_state, FileState::Processing | FileState::Other)) {
+                file.file_status = web.status;
+                if file.file_date.is_empty() && !web.date_created.is_empty() {
+                    file.file_date = web.date_created;
+                }
+            }
+            Ok(Some(file))
+        }
+        Ok(None) | Err(_) => Ok(Some(CfFile {
+            id: web.id,
+            mod_id: project_id,
+            display_name: web.display_name,
+            file_name: web.file_name,
+            game_versions: Vec::new(),
+            file_status: web.status,
+            is_server_pack: None,
+            server_pack_file_id: None,
+            release_type: 0,
+            file_date: web.date_created,
+            file_length: 0,
+            download_url: None,
+            hashes: Vec::new(),
+            dependencies: Vec::new(),
+        })),
+    }
+}
+
+fn clamp_approved(result: Result<Option<CfFile>>, already_approved: bool) -> Result<Option<CfFile>> {
+    match result {
+        Ok(Some(mut file)) if already_approved && is_pre_approval(file.file_status) => {
+            file.file_status = APPROVED_STATUS;
+            Ok(Some(file))
+        }
+        other => other,
+    }
+}
+
+pub fn is_known_approved(project_id: u64, file_id: u64) -> bool {
+    APPROVED_FILES.lock().unwrap_or_else(|e| e.into_inner()).contains(&(project_id, file_id))
+}
+
+fn update_approved_cache(project_id: u64, file_id: u64, result: &Result<Option<CfFile>>) {
+    let mut cache = APPROVED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(Some(file)) => match file_state(file.file_status) {
+            FileState::Approved => {
+                cache.insert((project_id, file_id));
+            }
+            FileState::Deleted | FileState::Rejected | FileState::MalwareDetected | FileState::Retired => {
+                cache.remove(&(project_id, file_id));
+            }
+            _ => {}
+        },
+        Ok(None) => {
+            cache.remove(&(project_id, file_id));
+        }
+        Err(_) => {}
+    }
+}
+
+/// Checks a release file's status on CurseForge. Cross-checks CurseForge's public web endpoint
+/// when Core API returns a stale pre-approval stage or 404, and prevents a file already confirmed
+/// as approved from regressing to a pre-approval pipeline stage on a lagging Core API origin node.
+pub async fn release_file(project_id: u64, file_id: u64, fresh: bool, previously_approved: bool) -> Result<Option<CfFile>> {
+    let already_approved = previously_approved || is_known_approved(project_id, file_id);
+    let core = file_lookup(project_id, file_id, fresh).await;
+    let merged = if should_check_web(&core, already_approved) {
+        let web = web_file(project_id, file_id).await.ok().flatten();
+        merge_web_file(project_id, core, web)
+    } else {
+        core
+    };
+    let result = clamp_approved(merged, already_approved);
+    update_approved_cache(project_id, file_id, &result);
+    result
+}
+
+/// Finds an already-approved client pack's lone server pack via CurseForge's public web endpoint
+/// when Core API hasn't populated `serverPackFileId` yet.
+pub async fn web_server_pack_id(project_id: u64, client_file_id: u64) -> Option<u64> {
+    let client = web_file(project_id, client_file_id).await.ok().flatten()?;
+    if !client.has_server_pack || client.additional_server_pack_files_count != 1 {
+        return None;
+    }
+    let children = web_additional_files(project_id, client_file_id).await.ok()?;
+    match children.as_slice() {
+        [only] => Some(only.id),
+        _ => None,
     }
 }
 
@@ -650,5 +813,67 @@ mod tests {
         ] {
             assert!(parse_file_id(invalid).is_err(), "should reject {invalid:?}");
         }
+    }
+
+    #[test]
+    fn web_fallback_and_monotonic_approval_ignore_stale_pipeline_nodes() {
+        use super::{clamp_approved, merge_web_file, should_check_web, CfFile, WebFile};
+        let cf = |status: u32| CfFile {
+            id: 2,
+            mod_id: 1,
+            display_name: "Server".into(),
+            file_name: "server.zip".into(),
+            game_versions: vec![],
+            file_status: status,
+            is_server_pack: Some(true),
+            server_pack_file_id: None,
+            release_type: 1,
+            file_date: "2026-12-16T09:40:09Z".into(),
+            file_length: 0,
+            download_url: None,
+            hashes: vec![],
+            dependencies: vec![],
+        };
+        let web = |status: u32| WebFile {
+            id: 2,
+            status,
+            date_created: "2026-12-16T09:40:09Z".into(),
+            display_name: "Server".into(),
+            file_name: "server.zip".into(),
+            has_server_pack: false,
+            additional_server_pack_files_count: 0,
+        };
+
+        assert!(!should_check_web(&Ok(Some(cf(4))), false));
+        assert!(!should_check_web(&Ok(Some(cf(18))), false));
+        assert!(should_check_web(&Ok(Some(cf(1))), false));
+        assert!(should_check_web(&Ok(Some(cf(19))), false));
+        assert!(should_check_web(&Ok(Some(cf(3))), false));
+        assert!(should_check_web(&Ok(None), false));
+        assert!(should_check_web(&Err(anyhow::anyhow!("timeout")), false));
+        // Once approved, stale pre-approval stages don't trigger another web request, but 404 still checks.
+        assert!(!should_check_web(&Ok(Some(cf(19))), true));
+        assert!(should_check_web(&Ok(None), true));
+
+        let upgraded = merge_web_file(1, Ok(Some(cf(3))), Some(web(4))).unwrap().unwrap();
+        assert_eq!(upgraded.file_status, 4);
+        assert_eq!(upgraded.is_server_pack, Some(true));
+
+        let from_missing = merge_web_file(1, Ok(None), Some(web(4))).unwrap().unwrap();
+        assert_eq!((from_missing.id, from_missing.file_status, from_missing.is_server_pack), (2, 4, None));
+
+        let unchanged = merge_web_file(1, Ok(Some(cf(3))), None).unwrap().unwrap();
+        assert_eq!(unchanged.file_status, 3);
+
+        // Monotonic approval: stale ScanningForMalware (19) or Processing (1) clamps to Approved (4),
+        // while real post-approval states like Deleted (7), Archived (8), or MalwareDetected (6) still show.
+        assert_eq!(clamp_approved(Ok(Some(cf(19))), true).unwrap().unwrap().file_status, 4);
+        assert_eq!(clamp_approved(Ok(Some(cf(1))), true).unwrap().unwrap().file_status, 4);
+        assert_eq!(clamp_approved(Ok(Some(cf(3))), true).unwrap().unwrap().file_status, 4);
+        assert_eq!(clamp_approved(Ok(Some(cf(7))), true).unwrap().unwrap().file_status, 7);
+        assert_eq!(clamp_approved(Ok(Some(cf(8))), true).unwrap().unwrap().file_status, 8);
+        assert_eq!(clamp_approved(Ok(Some(cf(6))), true).unwrap().unwrap().file_status, 6);
+        assert!(clamp_approved(Ok(None), true).unwrap().is_none());
+        assert_eq!(clamp_approved(Ok(Some(cf(19))), false).unwrap().unwrap().file_status, 19);
     }
 }

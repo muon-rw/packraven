@@ -51,13 +51,16 @@ pub struct Release {
     pub update_checker: Option<update_checker::Entry>,
 }
 
+// Large server packs (>1 GB) take 15+ minutes for CurseForge to scan before Core API indexes them.
+const CURSEFORGE_RECENT_MINUTES: i64 = 60;
+
 impl Release {
-    /// Returns whether we uploaded a CurseForge file for this release in the last 15 minutes, which
-    /// CurseForge's API may not find yet.
+    /// Returns whether we uploaded a CurseForge file for this release recently enough that
+    /// CurseForge's API may not find it yet.
     pub fn uploaded_to_curseforge_recently(&self) -> bool {
         let Some(curseforge) = &self.curseforge else { return false };
         let at = curseforge.last_upload.as_deref().unwrap_or(&self.published_at);
-        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| chrono::Utc::now().signed_duration_since(at) < chrono::Duration::minutes(15))
+        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| chrono::Utc::now().signed_duration_since(at) < chrono::Duration::minutes(CURSEFORGE_RECENT_MINUTES))
     }
 }
 
@@ -85,6 +88,11 @@ pub struct CurseforgeRelease {
     /// first few minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_upload: Option<String>,
+    /// Once CurseForge confirms a file is approved, stale Core API origin nodes mustn't regress it to Processing or Scanning for malware.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_approved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_approved: bool,
 }
 
 impl CurseforgeRelease {
@@ -187,7 +195,7 @@ struct StoredRelease {
 impl From<StoredRelease> for Release {
     fn from(stored: StoredRelease) -> Self {
         let legacy = match (stored.project_id, stored.file_id) {
-            (Some(project_id), Some(file_id)) => Some(CurseforgeRelease { project_id, file_id, server_file_id: stored.server_file_id, unsent_server_pack: None, server_pack_uploaded_by_you: false, last_upload: None }),
+            (Some(project_id), Some(file_id)) => Some(CurseforgeRelease { project_id, file_id, server_file_id: stored.server_file_id, unsent_server_pack: None, server_pack_uploaded_by_you: false, last_upload: None, client_approved: false, server_approved: false }),
             _ => None,
         };
         Self {
@@ -501,7 +509,7 @@ pub async fn publish(ctx: PublishContext, options: PublishOptions, log: Log) -> 
         // We record the release the moment CurseForge has it, so a publish that stops later leaves a release to
         // finish rather than one we'd upload twice.
         let unsent = UnsentServerPack { names: server_names.clone(), error: STOPPED_EARLY.into(), too_large: false, unconfirmed: false };
-        let mut curseforge = CurseforgeRelease { project_id: pack.config.curseforge.project_id, file_id, server_file_id: None, unsent_server_pack: Some(unsent), server_pack_uploaded_by_you: false, last_upload: Some(chrono::Utc::now().to_rfc3339()) };
+        let mut curseforge = CurseforgeRelease { project_id: pack.config.curseforge.project_id, file_id, server_file_id: None, unsent_server_pack: Some(unsent), server_pack_uploaded_by_you: false, last_upload: Some(chrono::Utc::now().to_rfc3339()), client_approved: false, server_approved: false };
         release.curseforge = Some(curseforge.clone());
         record(&pack, &releases_path, &release, &notes, &baseline_path)?;
         if let Err(error) = upload_server_pack(
@@ -701,6 +709,7 @@ async fn upload_server_pack(
             log.info(format!("Uploaded the server pack as file {server_file_id}"));
             curseforge.server_file_id = Some(server_file_id);
             curseforge.unsent_server_pack = None;
+            curseforge.server_approved = false;
             curseforge.last_upload = Some(chrono::Utc::now().to_rfc3339());
             Ok(ServerPackOutcome::Uploaded(server_file_id))
         }
@@ -790,7 +799,7 @@ pub enum PackFile {
 // A file CurseForge rejected or deleted is out of the way, but one it still holds would sit beside the
 // new upload, so we wait for you to delete it.
 async fn ensure_gone(project_id: u64, file_id: u64, what: &str) -> Result<()> {
-    if let Some(file) = curseforge::file(project_id, file_id).await?
+    if let Some(file) = curseforge::file_fresh(project_id, file_id).await?
         && !matches!(
             curseforge::file_state(file.file_status),
             curseforge::FileState::Deleted | curseforge::FileState::Rejected | curseforge::FileState::MalwareDetected | curseforge::FileState::FailedPublishing
@@ -821,6 +830,7 @@ pub async fn replace_curseforge_file(pack: &Pack, paths: &ReleasePaths, version:
         let notes = std::fs::read_to_string(pack.dir.join(CHANGELOG_ARCHIVE).join(format!("{version}.md"))).unwrap_or_default();
         let file_name = zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pack.client_zip_name(version));
         curseforge.file_id = upload_client_pack(pack, &zip, UploadNames { display_name, file_name }, &notes, log).await?;
+        curseforge.client_approved = false;
         curseforge.last_upload = Some(chrono::Utc::now().to_rfc3339());
         summary.push(format!("Uploaded the {version} client pack to CurseForge as file {}", curseforge.file_id));
     } else if let Some(old) = curseforge.server_file_id {
@@ -829,6 +839,7 @@ pub async fn replace_curseforge_file(pack: &Pack, paths: &ReleasePaths, version:
     log.info("CurseForge no longer has the old file");
     curseforge.server_file_id = None;
     curseforge.server_pack_uploaded_by_you = false;
+    curseforge.server_approved = false;
     // We save the new client file before the server pack goes up, so a failed server upload leaves it to retry.
     save_release(&releases_path, &release)?;
     summary.push(upload_release_server_pack(pack, paths, version, true, log).await?.summary(version));
@@ -896,11 +907,14 @@ pub fn mark_server_pack_uploaded(pack_data: &Path, version: &str, link: Option<&
             curseforge.server_file_id = Some(id);
             curseforge.unsent_server_pack = None;
             curseforge.server_pack_uploaded_by_you = false;
+            curseforge.server_approved = false;
             curseforge.last_upload = Some(chrono::Utc::now().to_rfc3339());
             Some(id)
         }
         None => {
             curseforge.server_pack_uploaded_by_you = true;
+            curseforge.server_approved = false;
+            curseforge.last_upload = Some(chrono::Utc::now().to_rfc3339());
             None
         }
     };
@@ -912,7 +926,11 @@ pub fn mark_server_pack_uploaded(pack_data: &Path, version: &str, link: Option<&
 /// CurseForge only reports the link once the client pack is public, and we record it then.
 pub async fn link_server_pack(releases_path: &Path, release: &mut Release) -> bool {
     let Some(curseforge) = release.curseforge.as_ref().filter(|c| c.server_file_id.is_none()) else { return true };
-    let linked = curseforge::file(curseforge.project_id, curseforge.file_id).await.ok().flatten().and_then(|file| file.server_pack_file_id);
+    let client = curseforge::release_file(curseforge.project_id, curseforge.file_id, false, curseforge.client_approved).await.ok().flatten();
+    let mut linked = client.as_ref().and_then(|file| file.server_pack_file_id);
+    if linked.is_none() && client.as_ref().is_some_and(|file| curseforge::file_state(file.file_status) == curseforge::FileState::Approved) {
+        linked = curseforge::web_server_pack_id(curseforge.project_id, curseforge.file_id).await;
+    }
     let Some(server_file_id) = linked else { return false };
     adopt_server_pack(release, server_file_id);
     let mut releases = load_releases(releases_path);
@@ -928,6 +946,21 @@ pub fn adopt_server_pack(release: &mut Release, server_file_id: u64) {
     if let Some(curseforge) = release.curseforge.as_mut().filter(|c| c.server_file_id.is_none()) {
         curseforge.server_file_id = Some(server_file_id);
         curseforge.unsent_server_pack = None;
+        curseforge.server_approved = false;
+    }
+}
+
+/// Persists confirmed CurseForge approvals so stale origin nodes never regress a release after a restart.
+pub fn record_approvals(releases_path: &Path, version: &str, client_approved: bool, server_approved: bool) {
+    if !client_approved && !server_approved {
+        return;
+    }
+    let mut releases = load_releases(releases_path);
+    let Some(cf) = releases.iter_mut().find(|r| r.version == version).and_then(|r| r.curseforge.as_mut()) else { return };
+    if (client_approved && !cf.client_approved) || (server_approved && !cf.server_approved) {
+        cf.client_approved |= client_approved;
+        cf.server_approved |= server_approved;
+        let _ = save_releases(releases_path, &releases);
     }
 }
 
@@ -1194,7 +1227,7 @@ mod tests {
     async fn leaves_a_server_pack_too_large_for_the_upload_api_to_you() {
         let path = std::env::temp_dir().join(format!("packraven-large-server-{}.zip", std::process::id()));
         std::fs::File::create(&path).unwrap().set_len(crate::curseforge::UPLOAD_LIMIT + 1).unwrap();
-        let mut curseforge = super::CurseforgeRelease { project_id: 5, file_id: 6, server_file_id: None, unsent_server_pack: None, server_pack_uploaded_by_you: false, last_upload: None };
+        let mut curseforge = super::CurseforgeRelease { project_id: 5, file_id: 6, server_file_id: None, unsent_server_pack: None, server_pack_uploaded_by_you: false, last_upload: None, client_approved: false, server_approved: false };
         let names = super::UploadNames { display_name: "Server Pack 1.0".into(), file_name: "pack-server.zip".into() };
         let outcome = super::upload_server_pack(
             &mut curseforge,
@@ -1248,10 +1281,19 @@ mod tests {
         assert_eq!(id, Some(9_660_156));
 
         let release = load_releases(&path).remove(0);
-        let cf = release.curseforge.unwrap();
+        let cf = release.curseforge.as_ref().unwrap();
         assert_eq!(cf.server_file_id, Some(9_660_156));
         assert!(cf.unsent_server_pack.is_none());
         assert!(!cf.server_pack_uploaded_by_you);
+        assert!(cf.last_upload.is_some());
+        assert!(release.uploaded_to_curseforge_recently());
+
+        std::fs::write(&path, json).unwrap();
+        let skipped = super::mark_server_pack_uploaded(&dir, "0.3.0", None).unwrap();
+        assert_eq!(skipped, None);
+        let release = load_releases(&path).remove(0);
+        let cf = release.curseforge.unwrap();
+        assert!(cf.server_pack_uploaded_by_you);
         assert!(cf.last_upload.is_some());
 
         std::fs::remove_dir_all(&dir).unwrap();

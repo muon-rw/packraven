@@ -1,10 +1,14 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
+
+const LOG_FLUSH_MS: u64 = 40;
+const MAX_BATCH_LINES: usize = 512;
 
 #[derive(Clone)]
 enum Sink {
@@ -20,11 +24,70 @@ pub struct Log {
     job: String,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct BatchLine {
+    stream: String,
+    text: String,
+}
+
 #[derive(Serialize, Clone)]
-struct LogLine<'a> {
-    job: &'a str,
-    stream: &'a str,
-    text: &'a str,
+struct LogBatch {
+    job: String,
+    lines: Vec<BatchLine>,
+}
+
+#[derive(Default)]
+struct LogBuffer {
+    pending: HashMap<String, Vec<BatchLine>>,
+    scheduled: bool,
+}
+
+impl LogBuffer {
+    fn push(&mut self, job: &str, stream: &str, text: &str) -> Option<Vec<BatchLine>> {
+        let entry = self.pending.entry(job.to_string()).or_default();
+        entry.push(BatchLine { stream: stream.to_string(), text: text.to_string() });
+        if entry.len() >= MAX_BATCH_LINES {
+            self.pending.remove(job)
+        } else {
+            None
+        }
+    }
+
+    fn take_job(&mut self, job: &str) -> Option<Vec<BatchLine>> {
+        self.pending.remove(job).filter(|lines| !lines.is_empty())
+    }
+
+    fn drop_job(&mut self, job: &str) {
+        self.pending.remove(job);
+    }
+
+    fn take_all(&mut self) -> Vec<(String, Vec<BatchLine>)> {
+        self.scheduled = false;
+        std::mem::take(&mut self.pending).into_iter().filter(|(_, lines)| !lines.is_empty()).collect()
+    }
+}
+
+fn log_buffer() -> &'static Mutex<LogBuffer> {
+    static BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
+    BUFFER.get_or_init(Default::default)
+}
+
+fn emit_batch(app: &AppHandle, job: String, lines: Vec<BatchLine>) {
+    let _ = app.emit("job-log-batch", LogBatch { job, lines });
+}
+
+fn flush_job(app: &AppHandle, job: &str) {
+    let lines = log_buffer().lock().unwrap().take_job(job);
+    if let Some(lines) = lines {
+        emit_batch(app, job.to_string(), lines);
+    }
+}
+
+fn flush_all(app: &AppHandle) {
+    let batches = log_buffer().lock().unwrap().take_all();
+    for (job, lines) in batches {
+        emit_batch(app, job, lines);
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -62,7 +125,25 @@ impl Log {
     pub fn stream(&self, stream: &str, text: &str) {
         match &self.sink {
             Sink::App(app) => {
-                let _ = app.emit("job-log", LogLine { job: &self.job, stream, text });
+                let mut schedule = false;
+                let immediate = {
+                    let mut buf = log_buffer().lock().unwrap();
+                    let batch = buf.push(&self.job, stream, text);
+                    if batch.is_none() && !buf.scheduled {
+                        buf.scheduled = true;
+                        schedule = true;
+                    }
+                    batch
+                };
+                if let Some(lines) = immediate {
+                    emit_batch(app, self.job.clone(), lines);
+                } else if schedule {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(LOG_FLUSH_MS)).await;
+                        flush_all(&app);
+                    });
+                }
             }
             #[cfg(test)]
             Sink::Console => println!("[{}/{stream}] {text}", self.job),
@@ -80,6 +161,11 @@ impl Log {
 
     pub fn state(&self, state: &'static str, message: Option<String>) {
         if let Sink::App(app) = &self.sink {
+            if state == "running" {
+                log_buffer().lock().unwrap().drop_job(&self.job);
+            } else {
+                flush_job(app, &self.job);
+            }
             let _ = app.emit("job-state", JobState { job: self.job.clone(), state, message });
         }
     }
@@ -226,5 +312,40 @@ mod tests {
         assert!(queue.cancel(0));
         assert!(!queue.cancel(5));
         assert_eq!(queue.items.iter().map(|(_, item)| *item).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn log_buffer_batches_and_flushes_by_job_or_limit() {
+        let mut buf = LogBuffer::default();
+        assert_eq!(buf.push("probe", "info", "starting"), None);
+        assert_eq!(buf.push("probe", "out", "line 1"), None);
+        assert_eq!(buf.push("server", "out", "other"), None);
+
+        let probe = buf.take_job("probe").unwrap();
+        assert_eq!(
+            probe,
+            vec![
+                BatchLine { stream: "info".into(), text: "starting".into() },
+                BatchLine { stream: "out".into(), text: "line 1".into() },
+            ]
+        );
+        assert_eq!(buf.take_job("probe"), None);
+
+        buf.scheduled = true;
+        let all = buf.take_all();
+        assert!(!buf.scheduled);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "server");
+
+        for i in 0..(MAX_BATCH_LINES - 1) {
+            assert_eq!(buf.push("burst", "out", &i.to_string()), None);
+        }
+        let flushed = buf.push("burst", "out", "last").unwrap();
+        assert_eq!(flushed.len(), MAX_BATCH_LINES);
+        assert_eq!(buf.take_job("burst"), None);
+
+        buf.push("probe", "out", "stale");
+        buf.drop_job("probe");
+        assert_eq!(buf.take_job("probe"), None);
     }
 }

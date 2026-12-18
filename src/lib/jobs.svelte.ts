@@ -119,14 +119,15 @@ function flushLogs() {
   pending.clear()
 }
 
-function queueLine(job: string, line: LogLine) {
-  const batch = pending.get(job)
-  if (batch) {
-    batch.push(line)
-    if (batch.length > MAX_LINES) batch.splice(0, batch.length - MAX_LINES)
-  } else {
-    pending.set(job, [line])
+function queueLines(job: string, lines: { stream: string; text: string }[]) {
+  if (!lines.length) return
+  let batch = pending.get(job)
+  if (!batch) {
+    batch = []
+    pending.set(job, batch)
   }
+  for (const line of lines) batch.push({ id: nextId++, stream: line.stream, text: line.text })
+  if (batch.length > MAX_LINES) batch.splice(0, batch.length - MAX_LINES)
   flushTimer ??= setTimeout(flushLogs, FLUSH_MS)
 }
 
@@ -144,7 +145,10 @@ export function startListening(): Promise<UnlistenFn[]> {
 function register(): Promise<UnlistenFn[]> {
   return Promise.all([
   listen<{ job: string; stream: string; text: string }>('job-log', ({ payload }) => {
-    queueLine(payload.job, { id: nextId++, stream: payload.stream, text: payload.text })
+    queueLines(payload.job, [payload])
+  }),
+  listen<{ job: string; lines: { stream: string; text: string }[] }>('job-log-batch', ({ payload }) => {
+    queueLines(payload.job, payload.lines)
   }),
   listen<{ job: string; state: JobPhase; message: string | null }>('job-state', ({ payload }) => {
     const entry = record(payload.job)

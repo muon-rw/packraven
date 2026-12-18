@@ -211,12 +211,28 @@ pub struct PathRule {
     pub folder: Option<String>,
     #[serde(default)]
     pub exact: Option<String>,
+    /// Matches `.json` files anywhere under a pack-root-relative directory (e.g. `"config/reliable_remover"`).
+    #[serde(default)]
+    pub root_folder: Option<String>,
+    /// Matches an exact pack-root-relative `.json` file (e.g. `"config/reliable_remover.json"`).
+    #[serde(default)]
+    pub root_exact: Option<String>,
+    /// Parses matched files with Gson's lenient JSON dialect regardless of Minecraft version.
+    #[serde(default)]
+    pub lenient: bool,
     pub category: String,
 }
 
 impl PathRule {
+    pub fn is_root_rule(&self) -> bool {
+        self.root_folder.is_some() || self.root_exact.is_some()
+    }
+
     /// Matches a path relative to `data/<namespace>/` (without `.json` suffix).
     pub fn matches(&self, namespace: &str, rest: &str) -> bool {
+        if self.is_root_rule() {
+            return false;
+        }
         if let Some(req_ns) = self.namespace.as_deref()
             && !req_ns.eq_ignore_ascii_case(namespace)
         {
@@ -228,6 +244,30 @@ impl PathRule {
         if let Some(folder) = self.folder.as_deref() {
             let trimmed = folder.trim_matches('/');
             return rest.strip_prefix(trimmed).is_some_and(|after| after.starts_with('/'));
+        }
+        false
+    }
+
+    /// Matches a normalized forward-slash pack-root-relative path (e.g. `"config/reliable_remover/rules.json"`).
+    pub fn matches_root(&self, norm_path: &str) -> bool {
+        let trimmed_path = norm_path.trim_start_matches("./").trim_start_matches('/');
+        if !trimmed_path.to_ascii_lowercase().ends_with(".json") {
+            return false;
+        }
+        if let Some(exact) = self.root_exact.as_deref() {
+            let clean = exact.trim_start_matches("./").trim_matches('/');
+            return trimmed_path.eq_ignore_ascii_case(clean)
+                || (!clean.to_ascii_lowercase().ends_with(".json")
+                    && trimmed_path[..trimmed_path.len() - 5].eq_ignore_ascii_case(clean));
+        }
+        if let Some(folder) = self.root_folder.as_deref() {
+            let clean = folder.trim_start_matches("./").trim_matches('/');
+            if clean.is_empty() {
+                return false;
+            }
+            return trimmed_path.len() > clean.len()
+                && trimmed_path[..clean.len()].eq_ignore_ascii_case(clean)
+                && trimmed_path.as_bytes()[clean.len()] == b'/';
         }
         false
     }
@@ -353,6 +393,9 @@ pub fn misode_partner_path_rules(misode_config: &MisodeConfig, active_partners: 
             namespace: None,
             folder: Some(path.to_string()),
             exact: None,
+            root_folder: None,
+            root_exact: None,
+            lenient: false,
             category: generator.id.clone(),
         });
     }
@@ -360,7 +403,13 @@ pub fn misode_partner_path_rules(misode_config: &MisodeConfig, active_partners: 
 }
 
 /// Loads `muon-rw/mcdocs/manifest.json` from persistent local storage, refreshing from GitHub only when absent or `force` is true.
+/// When `PACKRAVEN_MCDOCS_DIR` is set, reads directly from that local checkout instead.
 pub async fn load_muon_manifest(force: bool) -> Result<MuonManifest> {
+    if let Ok(dir) = std::env::var("PACKRAVEN_MCDOCS_DIR") {
+        let bytes = std::fs::read(Path::new(&dir).join("manifest.json"))
+            .with_context(|| format!("reading manifest.json from PACKRAVEN_MCDOCS_DIR ({dir})"))?;
+        return serde_json::from_slice(&bytes).context("parsing local PACKRAVEN_MCDOCS_DIR manifest.json");
+    }
     let path = cache_dir().join("muon").join("manifest.json");
     let url = format!("{MUON_MCDOCS_BASE}/manifest.json");
     load_cached(&path, &url, force, |bytes| {
@@ -370,8 +419,14 @@ pub async fn load_muon_manifest(force: bool) -> Result<MuonManifest> {
 }
 
 /// Loads a `.mcdoc` file from `muon-rw/mcdocs`, persisted locally and refreshed non-destructively.
+/// When `PACKRAVEN_MCDOCS_DIR` is set, reads directly from that local checkout instead.
 pub async fn load_muon_mcdoc(file: &str, force: bool) -> Result<String> {
     let rel = file.trim_start_matches('/');
+    if let Ok(dir) = std::env::var("PACKRAVEN_MCDOCS_DIR") {
+        let bytes = std::fs::read(Path::new(&dir).join(rel))
+            .with_context(|| format!("reading {rel} from PACKRAVEN_MCDOCS_DIR ({dir})"))?;
+        return parse_mcdoc_bytes(&bytes, rel);
+    }
     let safe_name = sanitize_version(&rel.replace('/', "_"));
     let path = cache_dir().join("muon").join(safe_name);
     let url = format!("{MUON_MCDOCS_BASE}/{rel}");

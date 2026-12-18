@@ -763,6 +763,8 @@ export interface DatapackStatusInfo {
   probeAvailable: boolean
   loadMs: number
   error: string | null
+  rootFolders?: string[]
+  rootFiles?: string[]
 }
 
 export interface DatapackDiagnostic {

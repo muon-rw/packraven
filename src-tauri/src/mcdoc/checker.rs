@@ -210,6 +210,12 @@ fn is_unconditionally_disabled_stub(root: &JsonNode) -> bool {
 /// Builds the root `McdocType` for a datapack file category, wrapping vanilla's schema with
 /// NeoForge/Fabric load conditions and NeoForge tag `remove`.
 pub fn resource_root_type(category: &str, tables: &SymbolTables) -> Option<McdocType> {
+    resource_root_type_for(category, tables, true)
+}
+
+/// Builds the root `McdocType` for a schema category, optionally wrapping top-level struct branches
+/// with Forge/NeoForge/Fabric load condition fields.
+pub fn resource_root_type_for(category: &str, tables: &SymbolTables, with_loader_conditions: bool) -> Option<McdocType> {
     if category == "pack_mcmeta" {
         return Some(McdocType::Reference { path: Some("::java::pack::Pack".into()), attributes: Vec::new() });
     }
@@ -271,7 +277,11 @@ pub fn resource_root_type(category: &str, tables: &SymbolTables) -> Option<Mcdoc
     let resources = tables.dispatchers.get("minecraft:resource")?;
     let cat_key = normalize_category(category);
     let root = resources.get(&cat_key)?;
-    Some(wrap_root_with_conditions(root, tables, 0))
+    if with_loader_conditions {
+        Some(wrap_root_with_conditions(root, tables, 0))
+    } else {
+        Some(root.clone())
+    }
 }
 
 /// Injects optional loader condition fields (`neoforge:conditions`, `fabric:load_conditions`, `conditions`)
@@ -1781,39 +1791,53 @@ impl<'a> Engine<'a> {
     }
 
     // Vanilla rejects a shaped recipe whose pattern and key disagree, so we report each mismatch.
+    // Grouped by each shaped recipe's enclosing object so multi-recipe files (like Reliable Recipes) check each recipe independently.
     fn check_crafting_symbols(&mut self) {
-        let mut rows: Vec<(Span, String)> = Vec::new();
-        let mut keys: Vec<(Span, String)> = Vec::new();
-        let mut has_key_object = false;
+        #[derive(Default)]
+        struct RecipeGroup {
+            rows: Vec<(Span, String)>,
+            keys: Vec<(Span, String)>,
+            has_key_object: bool,
+        }
+        let mut groups: HashMap<Option<JsonId>, RecipeGroup> = HashMap::new();
         for (id, info) in &self.attached {
             let node = self.arena.get(*id);
+            let owner = |n: &ArenaNode| n.parent.and_then(|p| self.arena.get(p).parent);
             match (&node.kind, crafting_role(&info.type_def)) {
-                (ArenaKind::String(s), Some(CraftingRole::Definition)) => rows.push((s.span, s.value.clone())),
-                (ArenaKind::String(s), Some(CraftingRole::Reference)) => keys.push((s.span, s.value.clone())),
-                (ArenaKind::Object(_), _) if has_crafting_keys(&info.type_def) => has_key_object = true,
+                (ArenaKind::String(s), Some(CraftingRole::Definition)) => {
+                    groups.entry(owner(node)).or_default().rows.push((s.span, s.value.clone()));
+                }
+                (ArenaKind::String(s), Some(CraftingRole::Reference)) => {
+                    groups.entry(owner(node)).or_default().keys.push((s.span, s.value.clone()));
+                }
+                (ArenaKind::Object(_), _) if has_crafting_keys(&info.type_def) => {
+                    groups.entry(node.parent).or_default().has_key_object = true;
+                }
                 _ => {}
             }
         }
-        rows.sort_by_key(|(span, _)| span.start);
-        keys.sort_by_key(|(span, _)| span.start);
-        let used: HashSet<char> = rows.iter().flat_map(|(_, row)| row.chars()).filter(|c| *c != ' ').collect();
-        let defined: HashSet<char> = keys.iter().filter_map(|(_, k)| single_char(k)).collect();
+        for mut group in groups.into_values() {
+            group.rows.sort_by_key(|(span, _)| span.start);
+            group.keys.sort_by_key(|(span, _)| span.start);
+            let used: HashSet<char> = group.rows.iter().flat_map(|(_, row)| row.chars()).filter(|c| *c != ' ').collect();
+            let defined: HashSet<char> = group.keys.iter().filter_map(|(_, k)| single_char(k)).collect();
 
-        for (span, key) in &keys {
-            let message = match single_char(key) {
-                None => format!("\"{key}\" isn't a valid key. Keys must be exactly one character."),
-                Some(' ') => "A space marks an empty slot in the pattern, so it can't be a key.".into(),
-                Some(c) if !rows.is_empty() && !used.contains(&c) => format!("The pattern doesn't use \"{c}\"."),
-                Some(_) => continue,
-            };
-            self.diagnostics.push(Diagnostic { span: *span, severity: Severity::Error, message });
-        }
-        if has_key_object {
-            for (span, row) in &rows {
-                let mut missing: Vec<char> = row.chars().filter(|c| *c != ' ' && !defined.contains(c)).collect();
-                missing.dedup();
-                for c in missing {
-                    self.diagnostics.push(Diagnostic { span: *span, severity: Severity::Error, message: format!("The key doesn't define \"{c}\".") });
+            for (span, key) in &group.keys {
+                let message = match single_char(key) {
+                    None => format!("\"{key}\" isn't a valid key. Keys must be exactly one character."),
+                    Some(' ') => "A space marks an empty slot in the pattern, so it can't be a key.".into(),
+                    Some(c) if !group.rows.is_empty() && !used.contains(&c) => format!("The pattern doesn't use \"{c}\"."),
+                    Some(_) => continue,
+                };
+                self.diagnostics.push(Diagnostic { span: *span, severity: Severity::Error, message });
+            }
+            if group.has_key_object {
+                for (span, row) in &group.rows {
+                    let mut missing: Vec<char> = row.chars().filter(|c| *c != ' ' && !defined.contains(c)).collect();
+                    missing.dedup();
+                    for c in missing {
+                        self.diagnostics.push(Diagnostic { span: *span, severity: Severity::Error, message: format!("The key doesn't define \"{c}\".") });
+                    }
                 }
             }
         }

@@ -2,6 +2,13 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### [0.8.0]
+### Added
+- JSON schema validation, autocomplete, and hover docs for mod config files outside `data/` (starting with Reliable Remover, Reliable Recipes, and Iron's Spellbooks spell configs in `config/`).
+
+### Changed
+- Performance improvements when clicking around in files
+
 ## [0.7.8] - 2026-12-16
 ### Fixed
 - Packs with mods that CurseForge flagged addonId `-1` (not available) being undetectable by setup, ever since the performance changes in 0.6.1

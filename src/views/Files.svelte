@@ -223,7 +223,7 @@
       openError = errorText(e)
     }
     await tick()
-    if (pinned) view?.focus()
+    if (pinned && workspace.active === path) view?.focus()
     focusEditor = true
   }
 

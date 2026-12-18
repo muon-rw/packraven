@@ -280,7 +280,22 @@ impl<'a> Binder<'a> {
                 for idx in indices {
                     if let AstIndex::Static(key) = idx {
                         let key = key.strip_prefix("minecraft:").unwrap_or(&key).to_string();
-                        map.insert(key, ty.clone());
+                        if let Some(existing) = map.get(&key)
+                            && (has_version_gate(existing) || has_version_gate(&ty))
+                        {
+                            let mut members = Vec::new();
+                            match existing.clone() {
+                                McdocType::Union { members: m, attributes } if attributes.is_empty() => members.extend(m),
+                                other => members.push(other),
+                            }
+                            match ty.clone() {
+                                McdocType::Union { members: m, attributes } if attributes.is_empty() => members.extend(m),
+                                other => members.push(other),
+                            }
+                            map.insert(key, McdocType::Union { members, attributes: Vec::new() });
+                        } else {
+                            map.insert(key, ty.clone());
+                        }
                     }
                 }
             }
@@ -1343,6 +1358,12 @@ impl<'a> Parser<'a> {
         }
         Ok(self.src[start..self.pos].to_string())
     }
+}
+
+fn has_version_gate(ty: &McdocType) -> bool {
+    ty.attributes()
+        .iter()
+        .any(|a| matches!(a.name.as_str(), "since" | "until" | "neoforge_since" | "neoforge_until"))
 }
 
 fn is_type_keyword(ident: &str) -> bool {

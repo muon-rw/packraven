@@ -42,6 +42,7 @@ export const treeUi = $state({ focused: null as string | null, status: null as G
 
 const MAX_CLOSED = 20
 const closed: string[] = []
+let openSeq = 0
 
 const bridge: { path: string | null; dispatch: ((spec: TransactionSpec) => void) | null } = { path: null, dispatch: null }
 
@@ -56,6 +57,7 @@ export function activeTab(): Tab | undefined {
 
 export function resetFor(pack: string | null) {
   if (workspace.pack === pack) return
+  openSeq++
   workspace.pack = pack
   workspace.tabs = []
   workspace.active = null
@@ -121,10 +123,13 @@ function logContent(path: string): FileContent {
 // Like VS Code, a preview tab shows a file until you open another one in its place. Editing
 // the file or opening it with pinned set keeps it open.
 export async function open(path: string, { pinned = true } = {}) {
+  const seq = ++openSeq
   if (!tab(path)) {
     const content = isLog(path) ? logContent(path) : await api.readFile(path)
+    if (seq !== openSeq) return
     const text = content.text ?? ''
     const state = content.text === null ? null : await editorState(path, text, stateOptions(content))
+    if (seq !== openSeq) return
     // A double-click opens the same file three times at once, so another call may have
     // added the tab while we were reading.
     if (!tab(path)) addTab(path, content, text, state, pinned)

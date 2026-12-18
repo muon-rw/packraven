@@ -1515,6 +1515,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     probeAvailable: true,
     loadMs: 14,
     error: null,
+    rootFolders: [],
+    rootFiles: [],
   }),
   datapack_probe: () => {
     const job = 'datapack-probe'

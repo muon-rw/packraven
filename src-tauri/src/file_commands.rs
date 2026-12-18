@@ -25,9 +25,15 @@ pub fn list_dir(state: State<'_, AppState>, path: String) -> CmdResult<Vec<Entry
 }
 
 #[tauri::command]
-pub fn read_file(state: State<'_, AppState>, path: String, allow_large: Option<bool>) -> CmdResult<FileContent> {
+pub async fn read_file(state: State<'_, AppState>, path: String, allow_large: Option<bool>) -> CmdResult<FileContent> {
     let settings = state.settings();
-    files::read(&settings.instance_dir, &path, settings.editor_limits(), allow_large.unwrap_or(false)).map_err(err)
+    let limits = settings.editor_limits();
+    let root = settings.instance_dir;
+    let allow = allow_large.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || files::read(&root, &path, limits, allow))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
 }
 
 #[tauri::command]

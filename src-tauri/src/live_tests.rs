@@ -719,6 +719,42 @@ async fn datapack_corpus_lint() {
         }
     }
 
+    // 1b. Collect root-relative schema JSON files (e.g. `config/reliable_remover/**/*.json`, `config/reliable_recipes/**/*.json`).
+    let mut seen_root_files = std::collections::HashSet::new();
+    for rule in &index.path_rules {
+        if let Some(exact) = rule.root_exact.as_deref() {
+            let rel = exact.trim_start_matches("./").trim_matches('/').to_string();
+            let p = pack.dir.join(&rel);
+            if p.is_file() && seen_root_files.insert(rel.clone())
+                && let Ok(text) = std::fs::read_to_string(&p)
+            {
+                pack_loose.push((rel, text));
+            }
+        }
+        if let Some(folder) = rule.root_folder.as_deref() {
+            let root = pack.dir.join(folder.trim_start_matches("./").trim_matches('/'));
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(&pack.dir) else { continue };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if seen_root_files.insert(rel.clone())
+                    && let Ok(text) = std::fs::read_to_string(p)
+                {
+                    pack_loose.push((rel, text));
+                }
+            }
+        }
+    }
+
     // 2. Collect all JSON files inside zipped preinstalled datapacks (in-memory, zero temp files on disk).
     let mut pack_zip_files: Vec<(String, String)> = Vec::new();
     for zp in &pack_zips {

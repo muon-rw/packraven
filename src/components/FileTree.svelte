@@ -75,8 +75,23 @@
   let systemDrag = false
   let suppressClick = false
 
-  type Row = { entry: DirEntry; depth: number; parent: string }
+  type Row = { entry: DirEntry; depth: number; parent: string; open: boolean }
   type DraftLine = { draft: true; depth: number }
+
+  // Updating tabindex and aria-selected directly on the affected rows avoids re-running
+  // every row's reactive effect across large expanded folders on every click.
+  const rowElements = new Map<string, HTMLElement>()
+
+  function bindRow(node: HTMLElement, path: string) {
+    rowElements.set(path, node)
+    node.setAttribute('aria-selected', String(untrack(() => selection.has(path))))
+    node.tabIndex = untrack(() => (path === tabStop ? 0 : -1))
+    return {
+      destroy() {
+        if (rowElements.get(path) === node) rowElements.delete(path)
+      },
+    }
+  }
 
   function sameEntries(a: DirEntry[] | undefined, b: DirEntry[]): boolean {
     if (!a || a.length !== b.length) return false
@@ -137,7 +152,7 @@
         if (!next) return
         focused = next.entry.path
         if (document.activeElement === document.body || tree?.contains(document.activeElement)) {
-          tree?.querySelector<HTMLElement>(`[data-path="${CSS.escape(next.entry.path)}"]`)?.focus()
+          rowElements.get(next.entry.path)?.focus()
         }
       })
     }
@@ -181,8 +196,9 @@
     const walk = (dir: string, depth: number) => {
       if (creating === dir) out.push({ draft: true, depth })
       for (const entry of children.get(dir) ?? []) {
-        out.push({ entry, depth, parent: dir })
-        if (expandable(entry) && expanded.has(entry.path)) walk(entry.path, depth + 1)
+        const open = expandable(entry) && expanded.has(entry.path)
+        out.push({ entry, depth, parent: dir, open })
+        if (open) walk(entry.path, depth + 1)
       }
     }
     walk('', 0)
@@ -190,8 +206,34 @@
   })
 
   let rows = $derived(lines.filter((line): line is Row => !('draft' in line)))
-  let tabStop = $derived(rows.some((r) => r.entry.path === focused) ? focused : (rows[0]?.entry.path ?? null))
   let entries = $derived(new Map(rows.map((r) => [r.entry.path, r.entry])))
+  let tabStop = $derived(focused && entries.has(focused) ? focused : (rows[0]?.entry.path ?? null))
+
+  let currentTabStop: string | null = null
+  $effect(() => {
+    const next = tabStop
+    if (currentTabStop !== null && currentTabStop !== next) {
+      const prev = rowElements.get(currentTabStop)
+      if (prev) prev.tabIndex = -1
+    }
+    if (next !== null) {
+      const el = rowElements.get(next)
+      if (el) el.tabIndex = 0
+    }
+    currentTabStop = next
+  })
+
+  let renderedSelection = new Set<string>()
+  $effect(() => {
+    const next = new Set(selection)
+    for (const path of renderedSelection) {
+      if (!next.has(path)) rowElements.get(path)?.setAttribute('aria-selected', 'false')
+    }
+    for (const path of next) {
+      if (!renderedSelection.has(path)) rowElements.get(path)?.setAttribute('aria-selected', 'true')
+    }
+    renderedSelection = next
+  })
 
   let changes = $derived.by(() => {
     const map = new Map<string, string>()
@@ -326,7 +368,7 @@
     if (suppressClick || fromNameField(event)) return
     const path = row.entry.path
     focused = path
-    picker.click(event, path, rows.map((r) => r.entry.path))
+    picker.click(event, path, event.shiftKey ? rows.map((r) => r.entry.path) : [])
     if (isPlainClick(event)) activate(row)
   }
 
@@ -339,7 +381,7 @@
     if (!path) return
     focused = path
     await tick()
-    tree.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)?.focus()
+    rowElements.get(path)?.focus()
   }
 
   function onKey(event: KeyboardEvent) {
@@ -980,12 +1022,12 @@
       <div
         role="treeitem"
         aria-level={row.depth + 1}
-        aria-expanded={expandable(row.entry) ? expanded.has(row.entry.path) : undefined}
-        aria-selected={selection.has(row.entry.path)}
-        tabindex={row.entry.path === tabStop ? 0 : -1}
+        aria-expanded={expandable(row.entry) ? row.open : undefined}
+        aria-selected="false"
+        tabindex={-1}
         data-path={row.entry.path}
+        use:bindRow={row.entry.path}
         class="row"
-        class:selected={selection.has(row.entry.path)}
         class:ignored={row.entry.ignored}
         class:archived={row.entry.archived}
         title={row.entry.archived ? `Inside ${nameOf(outerArchive(row.entry.path))}, read-only` : undefined}
@@ -1000,13 +1042,13 @@
         onlostpointercapture={cancelDrag}
         onfocus={() => (focused = row.entry.path)}
       >
-        <Twisty open={expandable(row.entry) ? expanded.has(row.entry.path) : null} />
+        <Twisty open={expandable(row.entry) ? row.open : null} />
         {#if renaming}
           {@render nameInput()}
         {:else}
           <span class="name" class:dir={row.entry.isDir}>{row.entry.name}</span>
         {/if}
-        {#if loading.has(row.entry.path)}<span class="small muted">loading</span>{/if}
+        {#if row.open && loading.has(row.entry.path)}<span class="small muted">loading</span>{/if}
         {#if status}
           <span class="status s{status}" title="Changed in git">{status}</span>
         {:else if row.entry.isDir && changedDirs.has(row.entry.path)}
@@ -1078,7 +1120,7 @@
     outline-offset: -2px;
   }
 
-  .row.selected {
+  .row:global([aria-selected='true']) {
     background: var(--here);
   }
 
@@ -1092,7 +1134,7 @@
   }
 
   /* Entries inside a jar or zip take a warm tint, since you can look but not change them. */
-  .row.archived:not(.selected):not(:hover) {
+  .row.archived:not([aria-selected='true']):not(:hover) {
     background: color-mix(in srgb, var(--ochre) 14%, transparent);
   }
 

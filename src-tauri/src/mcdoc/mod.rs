@@ -21,7 +21,7 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Emitter, Manager};
 
-use checker::{check_json_with_type, resource_root_type, CheckEnv};
+use checker::{check_json_with_type, resource_root_type_for, CheckEnv};
 use completer::{byte_to_utf16, CompleteOptions, CompletionResult, HoverInfo};
 use json_parser::Severity;
 use registries::{
@@ -45,6 +45,10 @@ pub struct DatapackStatus {
     pub probe_available: bool,
     pub load_ms: u64,
     pub error: Option<String>,
+    /// Pack-root-relative folders (e.g. `config/reliable_remover`) whose `.json` files have active mcdoc schemas.
+    pub root_folders: Vec<String>,
+    /// Exact pack-root-relative `.json` files (e.g. `config/reliable_remover.json`) with active mcdoc schemas.
+    pub root_files: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -85,6 +89,43 @@ fn loaders_the_pack_ignores(loader: Option<&ModLoader<'_>>, mod_ids: &std::colle
 }
 
 impl DatapackIndex {
+    fn resolve_root_rule(&self, norm: &str) -> Option<&fetch::PathRule> {
+        self.path_rules
+            .iter()
+            .filter(|r| r.is_root_rule() && r.matches_root(norm))
+            .max_by_key(|r| {
+                (
+                    r.root_exact.is_some(),
+                    r.root_exact
+                        .as_ref()
+                        .map(String::len)
+                        .or_else(|| r.root_folder.as_ref().map(String::len))
+                        .unwrap_or(0),
+                )
+            })
+    }
+
+    fn resolve_data_rule(&self, norm: &str) -> Option<&fetch::PathRule> {
+        let after_data = norm.strip_prefix("data/").or_else(|| norm.find("/data/").map(|i| &norm[i + 6..]))?;
+        let stripped = after_data.strip_suffix(".json")?;
+        let (namespace, rest) = stripped.split_once('/')?;
+        // Exact rules beat folder rules, namespaced rules beat wildcard rules, then longest match wins.
+        self.path_rules
+            .iter()
+            .filter(|r| r.matches(namespace, rest))
+            .max_by_key(|r| {
+                (
+                    r.exact.is_some(),
+                    r.namespace.is_some(),
+                    r.exact
+                        .as_ref()
+                        .map(String::len)
+                        .or_else(|| r.folder.as_ref().map(String::len))
+                        .unwrap_or(0),
+                )
+            })
+    }
+
     pub fn resolve_category(&self, path: &str) -> Option<String> {
         let norm = path.replace('\\', "/");
         let name = norm.rsplit('/').next().unwrap_or(&norm);
@@ -97,25 +138,11 @@ impl DatapackIndex {
         if name.eq_ignore_ascii_case("fabric_loader_dependencies.json") {
             return Some("fabric:dependency_overrides".into());
         }
-        if let Some(after_data) = norm.strip_prefix("data/").or_else(|| norm.find("/data/").map(|i| &norm[i + 6..]))
-            && let Some(stripped) = after_data.strip_suffix(".json")
-            && let Some((namespace, rest)) = stripped.split_once('/')
-        {
-            // Exact rules beat folder rules, namespaced rules beat wildcard rules, then longest match wins.
-            if let Some(rule) = self
-                .path_rules
-                .iter()
-                .filter(|r| r.matches(namespace, rest))
-                .max_by_key(|r| {
-                    (
-                        r.exact.is_some(),
-                        r.namespace.is_some(),
-                        r.exact.as_ref().map(String::len).or_else(|| r.folder.as_ref().map(String::len)).unwrap_or(0),
-                    )
-                })
-            {
-                return Some(rule.category.clone());
-            }
+        if let Some(rule) = self.resolve_root_rule(&norm) {
+            return Some(rule.category.clone());
+        }
+        if let Some(rule) = self.resolve_data_rule(&norm) {
+            return Some(rule.category.clone());
         }
         parse_data_file_path(&norm, &self.registries.known)
             .or_else(|| registries::parse_asset_file_path(&norm))
@@ -124,12 +151,20 @@ impl DatapackIndex {
 
     /// Returns how this pack's Minecraft version and loader parse the file at `path`.
     pub fn json_dialect(&self, path: &str) -> Option<json_parser::JsonDialect> {
+        let norm = path.replace('\\', "/");
+        if self.resolve_root_rule(&norm).or_else(|| self.resolve_data_rule(&norm)).is_some_and(|r| r.lenient) {
+            return Some(json_parser::JsonDialect::Lenient);
+        }
         let minecraft = self.version.minecraft.as_deref()?;
         let category = self.resolve_category(path);
         Some(json_dialect_for(minecraft, self.version.neoforge.is_some(), category.as_deref(), &self.registries.known))
     }
 
     fn reads_primitives_as_strings(&self, path: &str) -> bool {
+        let norm = path.replace('\\', "/");
+        if self.resolve_root_rule(&norm).is_some() {
+            return false;
+        }
         let category = self.resolve_category(path);
         self.version.minecraft.as_deref().is_some_and(|mc| version::compare_version(mc, "1.20.5") == std::cmp::Ordering::Less)
             && !category.as_deref().is_some_and(|c| c.starts_with("tag/") || loads_through_registry_data_loader(c, &self.registries.known))
@@ -155,6 +190,9 @@ impl DatapackIndex {
     }
 
     pub fn file_load(&self, path: &str, files: &dyn overlays::PackFiles) -> overlays::FileLoad {
+        if self.resolve_root_rule(&path.replace('\\', "/")).is_some() {
+            return overlays::FileLoad::Loaded;
+        }
         let (Some(minecraft), Some(format)) = (self.version.minecraft.as_deref(), self.data_pack_format) else {
             return overlays::FileLoad::Loaded;
         };
@@ -173,14 +211,19 @@ impl DatapackIndex {
         let parsed = json_parser::parse_as(text, allow_ext, self.json_dialect(path));
         let mut diagnostics = parsed.diagnostics;
 
+        let is_root_rule = self.resolve_root_rule(&path.replace('\\', "/")).is_some();
         let file_start = json_parser::Span::new(0, text.len().min(1));
-        if let Some((severity, message)) = self.version.minecraft.as_deref().and_then(|mc| unloaded_folder_message(path, mc)) {
+        if !is_root_rule
+            && let Some((severity, message)) = self.version.minecraft.as_deref().and_then(|mc| unloaded_folder_message(path, mc))
+        {
             diagnostics.push(json_parser::Diagnostic { span: file_start, severity, message });
-        } else if let Some(message) = foreign_loader_folder_message(path, self.foreign_loader_folders) {
+        } else if !is_root_rule
+            && let Some(message) = foreign_loader_folder_message(path, self.foreign_loader_folders)
+        {
             diagnostics.push(json_parser::Diagnostic { span: file_start, severity: Severity::Info, message });
         } else if let Some(root) = &parsed.root
             && let Some(category) = self.resolve_category(path)
-            && let Some(root_type) = resource_root_type(&category, &self.tables)
+            && let Some(root_type) = resource_root_type_for(&category, &self.tables, !is_root_rule)
         {
             let env = CheckEnv {
                 tables: &self.tables,
@@ -216,8 +259,9 @@ impl DatapackIndex {
 
     pub fn complete(&self, path: &str, text: &str, utf16_offset: usize) -> CompletionResult {
         let empty = CompletionResult::empty(utf16_offset);
+        let is_root_rule = self.resolve_root_rule(&path.replace('\\', "/")).is_some();
         let Some(category) = self.resolve_category(path) else { return empty };
-        let Some(root_type) = resource_root_type(&category, &self.tables) else { return empty };
+        let Some(root_type) = resource_root_type_for(&category, &self.tables, !is_root_rule) else { return empty };
         let allow_ext = path.to_lowercase().ends_with(".jsonc");
         let dialect = self.json_dialect(path);
         let parsed = json_parser::parse_as(text, allow_ext, dialect);
@@ -238,8 +282,9 @@ impl DatapackIndex {
     }
 
     pub fn hover(&self, path: &str, text: &str, utf16_offset: usize) -> Option<HoverInfo> {
+        let is_root_rule = self.resolve_root_rule(&path.replace('\\', "/")).is_some();
         let category = self.resolve_category(path)?;
-        let root_type = resource_root_type(&category, &self.tables)?;
+        let root_type = resource_root_type_for(&category, &self.tables, !is_root_rule)?;
         let parsed = json_parser::parse_as(text, path.to_lowercase().ends_with(".jsonc"), self.json_dialect(path));
         let root = parsed.root.as_ref()?;
         let env = CheckEnv {
@@ -491,6 +536,7 @@ impl DatapackCache {
                 let symbol_count = tables.mcdoc.len();
                 let registry_entries: usize = registries.entries.values().map(Vec::len).sum();
                 let code_source = registries.code_source;
+                let (root_folders, root_files) = root_path_lists(&path_rules);
                 let index = Arc::new(DatapackIndex {
                     tables,
                     registries,
@@ -510,6 +556,8 @@ impl DatapackCache {
                     probe_available,
                     load_ms: started.elapsed().as_millis() as u64,
                     error: None,
+                    root_folders,
+                    root_files,
                 };
                 self.inner.lock().unwrap().current = Some(CachedDatapack {
                     root,
@@ -792,6 +840,7 @@ impl DatapackCache {
         let symbol_count = tables.mcdoc.len();
         let registry_entries: usize = registries.entries.values().map(Vec::len).sum();
         let code_source = registries.code_source;
+        let (root_folders, root_files) = root_path_lists(&path_rules);
         let index = Arc::new(DatapackIndex {
             tables: Arc::clone(&tables),
             registries,
@@ -811,6 +860,8 @@ impl DatapackCache {
             probe_available,
             load_ms: started.elapsed().as_millis() as u64,
             error: None,
+            root_folders,
+            root_files,
         };
         let mut guard = self.inner.lock().unwrap();
         guard.base = Some(CachedBase {
@@ -841,6 +892,28 @@ impl DatapackCache {
         });
         (status, Some(index))
     }
+}
+
+fn root_path_lists(rules: &[fetch::PathRule]) -> (Vec<String>, Vec<String>) {
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for rule in rules {
+        if let Some(folder) = &rule.root_folder {
+            let clean = folder.trim_start_matches("./").trim_matches('/').to_string();
+            if !clean.is_empty() && !folders.contains(&clean) {
+                folders.push(clean);
+            }
+        }
+        if let Some(exact) = &rule.root_exact {
+            let clean = exact.trim_start_matches("./").trim_matches('/').to_string();
+            if !clean.is_empty() && !files.contains(&clean) {
+                files.push(clean);
+            }
+        }
+    }
+    folders.sort();
+    files.sort();
+    (folders, files)
 }
 
 /// Picks the JSON parser Minecraft uses for a data file, as read from each version's loaders:
@@ -1495,5 +1568,66 @@ dispatch minecraft:resource["worldgen/noise"] to struct { name: string }
         assert_eq!(loaders_the_pack_ignores(Some(&ModLoader::Fabric("0.16.0")), &none), ["forge", "neoforge"]);
         assert_eq!(loaders_the_pack_ignores(Some(&ModLoader::Forge("47.4.10")), &ffapi), ["neoforge"]);
         assert!(loaders_the_pack_ignores(None, &none).is_empty());
+    }
+
+    #[test]
+    fn resolves_root_path_rules_with_lenient_dialect_and_merges_versioned_dispatches() {
+        let mut tables = SymbolTables::default();
+        parser::parse_and_bind(
+            r#"
+#[since="1.21.2"]
+dispatch minecraft:recipe_serializer["minecraft:crafting_transmute"] to struct ModernTransmute { modern: boolean }
+#[until="1.21.2"]
+dispatch minecraft:recipe_serializer["minecraft:crafting_transmute"] to struct BackportTransmute { legacy: boolean }
+dispatch minecraft:resource["demo:rules"] to struct { ok: boolean }
+dispatch minecraft:resource["demo:config"] to struct { enabled: boolean }
+"#,
+            "::demo",
+            &mut tables,
+        )
+        .unwrap();
+
+        let path_rules = vec![
+            fetch::PathRule {
+                root_folder: Some("config/demo".into()),
+                lenient: true,
+                category: "demo:rules".into(),
+                ..Default::default()
+            },
+            fetch::PathRule {
+                root_exact: Some("config/demo.json".into()),
+                lenient: true,
+                category: "demo:config".into(),
+                ..Default::default()
+            },
+        ];
+        let (folders, files) = root_path_lists(&path_rules);
+        assert_eq!(folders, ["config/demo"]);
+        assert_eq!(files, ["config/demo.json"]);
+
+        let index = DatapackIndex {
+            tables: Arc::new(tables),
+            registries: RegistryIndex::default(),
+            version: VersionContext { minecraft: Some("26.1".into()), neoforge: None },
+            path_rules,
+            ignored_loaders: Vec::new(),
+            foreign_loader_folders: &[("forge", "Forge")],
+            data_pack_format: None,
+        };
+
+        assert_eq!(index.resolve_category("config/demo/nested/rules.json").as_deref(), Some("demo:rules"));
+        assert_eq!(index.resolve_category("config/demo/data/minecraft/recipes/foo.json").as_deref(), Some("demo:rules"));
+        assert_eq!(index.resolve_category("config/demo/example.json.disabled"), None);
+        assert_eq!(index.resolve_category("config/demo.json").as_deref(), Some("demo:config"));
+        assert_eq!(index.json_dialect("config/demo/a.json"), Some(json_parser::JsonDialect::Lenient));
+        // Lenient comments must not error even on strict MC 26.1, and datapack folder warnings must not trigger.
+        let commented = "// comment\n{ \"ok\": true }";
+        let diags = index.lint("config/demo/data/minecraft/recipes/foo.json", commented);
+        assert!(diags.iter().all(|d| d.severity != "error"), "lenient comment should not error: {diags:?}");
+        assert!(!diags.iter().any(|d| d.message.contains("doesn't load")), "root rule must not trigger datapack folder warning: {diags:?}");
+
+        // Version-gated dispatches merged into a union rather than overwriting each other.
+        let disp = &index.tables.dispatchers["minecraft:recipe_serializer"]["crafting_transmute"];
+        assert!(matches!(disp, types::McdocType::Union { members, .. } if members.len() == 2), "{disp:?}");
     }
 }

@@ -1278,3 +1278,306 @@ fn validates_and_completes_bettercombat_irons_and_dynamic_difficulty() {
     let dd_keys: Vec<String> = index.complete(dd_path, dd_key_src, dd_key_cursor).items.into_iter().map(|i| i.label).collect();
     assert!(dd_keys.contains(&"starting_level".to_string()) && dd_keys.contains(&"apply_level_bonuses".to_string()), "dd keys: {dd_keys:?}");
 }
+
+#[test]
+fn validates_and_completes_reliable_remover_and_reliable_recipes() {
+    let manifest = load_muon_manifest_for_test();
+    let has_both = manifest.schemas.iter().any(|e| e.id == "reliable_remover")
+        && manifest.schemas.iter().any(|e| e.id == "reliable_recipes");
+    if !has_both {
+        return;
+    }
+
+    let mut tables = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(super::fetch::load_vanilla_symbols(false))
+        .expect("load vanilla symbols for test");
+    parse_and_bind(PACKRAVEN_MCDOC, "::packraven", &mut tables).unwrap();
+    let mut path_rules = Vec::new();
+    for id in ["reliable_remover", "reliable_recipes"] {
+        let entry = manifest.schemas.iter().find(|e| e.id == id).unwrap();
+        let src = load_muon_mcdoc_for_test(&entry.file);
+        parse_and_bind(&src, &entry.module, &mut tables).unwrap();
+        path_rules.extend(entry.paths.iter().cloned());
+    }
+    super::checker::enhance_symbol_tables(&mut tables);
+
+    let mut registries = RegistryIndex { code_source: super::registries::CodeRegistrySource::ProbeRaven, ..Default::default() };
+    registries.insert_entries(
+        "item",
+        [
+            "minecraft:tnt".into(),
+            "minecraft:stick".into(),
+            "minecraft:bamboo".into(),
+            "minecraft:diamond".into(),
+            "minecraft:emerald".into(),
+            "minecraft:diamond_sword".into(),
+            "minecraft:netherite_sword".into(),
+            "minecraft:golden_apple".into(),
+            "minecraft:gravel".into(),
+            "minecraft:flint".into(),
+            "minecraft:dirt".into(),
+            "minecraft:oak_planks".into(),
+            "minecraft:bamboo_planks".into(),
+            "minecraft:potion".into(),
+            "minecraft:turtle_helmet".into(),
+            "minecraft:glass_bottle".into(),
+            "minecraft:blaze_powder".into(),
+            "minecraft:experience_bottle".into(),
+            "minecraft:shulker_box".into(),
+            "minecraft:red_dye".into(),
+            "minecraft:red_shulker_box".into(),
+        ],
+    );
+    registries.insert_entries("block", ["minecraft:anvil".into(), "minecraft:tnt".into()]);
+    registries.insert_entries("data_component_type", ["minecraft:potion_contents".into()]);
+    registries.insert_entries("mob_effect", ["minecraft:poison".into(), "minecraft:slowness".into()]);
+    registries.insert_entries("potion", ["minecraft:awkward".into(), "minecraft:turtle_master".into()]);
+    registries.insert_entries("enchantment", ["minecraft:mending".into(), "minecraft:fortune".into()]);
+    registries.insert_entries("painting_variant", ["minecraft:wasteland".into()]);
+    registries.insert_entries("dimension", ["minecraft:the_nether".into(), "minecraft:the_end".into()]);
+    registries.insert_entries("entity_type", ["minecraft:zombie".into(), "minecraft:pig".into()]);
+    registries.insert_entries("recipe", ["minecraft:cake".into(), "minecraft:wooden_pickaxe".into(), "minecraft:repair_item".into()]);
+    registries.insert_entries(
+        "recipe_serializer",
+        [
+            "minecraft:crafting_shaped".into(),
+            "minecraft:crafting_shapeless".into(),
+            "minecraft:brewing".into(),
+            "minecraft:crafting_transmute".into(),
+        ],
+    );
+    registries.insert_entries("tag/item", ["minecraft:logs".into(), "minecraft:planks".into(), "minecraft:pickaxes".into(), "c:foods".into()]);
+    registries.insert_entries("tag/block", ["minecraft:beds".into()]);
+    registries.insert_entries("tag/enchantment", ["minecraft:curse".into()]);
+    registries.finalize();
+
+    let make_index = |mc: &str| super::DatapackIndex {
+        tables: std::sync::Arc::new(tables.clone()),
+        registries: registries.clone(),
+        version: VersionContext { minecraft: Some(mc.into()), neoforge: Some("21.1.265".into()) },
+        path_rules: path_rules.clone(),
+        ignored_loaders: vec!["forge", "fabric"],
+        foreign_loader_folders: &[],
+        data_pack_format: None,
+    };
+
+    let idx_21_1 = make_index("1.21.1");
+    let idx_21_4 = make_index("1.21.4");
+    let idx_26_1 = make_index("26.1");
+
+    // --- 1. Reliable Remover ---
+    let rr_path = "config/reliable_remover/create/nerfs.json";
+    assert_eq!(idx_26_1.resolve_category(rr_path).as_deref(), Some("reliable_remover:rules"));
+    assert_eq!(idx_26_1.resolve_category("config/reliable_remover/removal_example.json.disabled"), None);
+    assert_eq!(idx_26_1.resolve_category("config/reliable_remover.json").as_deref(), Some("reliable_remover:config"));
+
+    let rr_valid = r##"[
+        // Lenient comment must be accepted on 26.1
+        {
+            "action": "remove",
+            "items": ["minecraft:tnt", "#minecraft:logs"],
+            "dimensions": "minecraft:the_nether",
+            "not": { "items": ["minecraft:stick"] }
+        },
+        {
+            "actions": ["remove_chest_loot", "remove_trade"],
+            "items": "minecraft:diamond",
+            "replace_with": "minecraft:diamond_sword[damage=500,!enchantments]"
+        },
+        {
+            "action": "remove_interactions",
+            "blocks": ["minecraft:anvil", "#minecraft:beds"]
+        },
+        {
+            "action": "remove_enchantment",
+            "enchantments": ["minecraft:mending", "#minecraft:curse"],
+            "items": ["#minecraft:pickaxes"]
+        },
+        {
+            "action": "remove_effect",
+            "effects": ["minecraft:poison"],
+            "replace_with": "minecraft:slowness"
+        },
+        {
+            "action": "remove_painting",
+            "paintings": ["minecraft:wasteland"]
+        },
+        {
+            "action": "remove",
+            "patterns": ["/.*_sword/"],
+            "registry": ["tag"],
+            "tag_type": ["item"]
+        }
+    ]"##;
+    let rr_diags = idx_26_1.lint(rr_path, rr_valid);
+    assert!(
+        rr_diags.iter().all(|d| d.severity != "error" && d.message.contains("comments")),
+        "valid reliable_remover rules failed: {rr_diags:?}"
+    );
+
+    let rr_bad = r#"{ "action": "bogus_action", "items": ["minecraft:not_an_item"], "unknown_field": 1 }"#;
+    let rr_bad_diags = idx_26_1.lint(rr_path, rr_bad);
+    assert!(rr_bad_diags.len() >= 3, "expected action + item + unknown_field diagnostics: {rr_bad_diags:?}");
+
+    let rr_cfg = r#"{ "showRemovalMessage": true, "removeItemsFromRecipeViewers": true, "blacklistedItems": ["minecraft:tnt"] }"#;
+    assert!(idx_26_1.lint("config/reliable_remover.json", rr_cfg).is_empty());
+
+    let rr_act_src = r#"{ "action": "remove_" }"#;
+    let rr_act_cursor = rr_act_src.find("remove_").unwrap() + "remove_".len();
+    let rr_act_items: Vec<String> = idx_26_1.complete(rr_path, rr_act_src, rr_act_cursor).items.into_iter().map(|i| i.label).collect();
+    assert!(rr_act_items.contains(&"remove_enchantment".to_string()), "rr action completions: {rr_act_items:?}");
+
+    // --- 2. Reliable Recipes ---
+    let rrec_path = "config/reliable_recipes/tweaks.json";
+    assert_eq!(idx_21_4.resolve_category(rrec_path).as_deref(), Some("reliable_recipes:config"));
+    assert_eq!(idx_21_4.resolve_category("reliable_recipes/root_tweaks.json").as_deref(), Some("reliable_recipes:config"));
+    assert_eq!(idx_21_4.resolve_category("config/reliable_recipes.json").as_deref(), Some("reliable_recipes:mod_config"));
+
+    let rrec_valid_21_4 = r##"[
+        {
+            "action": "remove_recipe",
+            "id": ["minecraft:wooden_pickaxe", "/.*_hoe/"],
+            "not": { "mod": "minecraft" }
+        },
+        {
+            "action": "replace_input",
+            "target": "minecraft:stick",
+            "replacement": ["minecraft:bamboo", "minecraft:stick"],
+            "mod": "minecraft"
+        },
+        {
+            "action": "replace_output",
+            "replacement": "minecraft:golden_apple",
+            "id": "minecraft:cake"
+        },
+        {
+            "action": "prevent_repair",
+            "target": "/.*_sword/"
+        },
+        {
+            "action": "set_repair_material",
+            "target": "minecraft:diamond_sword",
+            "material": ["minecraft:dirt", "#minecraft:planks"]
+        },
+        {
+            "action": "remove_from_tag",
+            "tag": "c:foods",
+            "id": ["minecraft:tnt"]
+        },
+        {
+            "action": "add_to_tag",
+            "tags": ["minecraft:planks"],
+            "id": "minecraft:bamboo_planks"
+        },
+        {
+            "action": "clear_tag",
+            "tags": ["c:foods"]
+        },
+        {
+            "action": "add_recipe",
+            "id": "reliable_recipes:flint_from_gravel",
+            "recipe": {
+                "type": "minecraft:crafting_shapeless",
+                "ingredients": ["minecraft:gravel", "minecraft:gravel"],
+                "result": { "id": "minecraft:flint", "count": 1 }
+            }
+        },
+        {
+            "action": "add_recipe",
+            "id": "reliable_recipes:stick_box",
+            "type": "minecraft:crafting_shaped",
+            "pattern": ["AA"],
+            "key": { "A": "minecraft:stick" },
+            "result": { "id": "minecraft:diamond", "count": 1 }
+        },
+        {
+            "action": "add_recipe",
+            "id": "reliable_recipes:dirt_box",
+            "type": "minecraft:crafting_shaped",
+            "pattern": ["BB"],
+            "key": { "B": "minecraft:dirt" },
+            "result": { "id": "minecraft:emerald", "count": 1 }
+        }
+    ]"##;
+    let rrec_diags = idx_21_4.lint(rrec_path, rrec_valid_21_4);
+    assert!(rrec_diags.is_empty(), "valid reliable_recipes rules failed: {rrec_diags:?}");
+
+    // Two shaped recipes in one array must check pattern/key symbols independently!
+    let rrec_bad_shaped = r#"[
+        {
+            "action": "add_recipe",
+            "type": "minecraft:crafting_shaped",
+            "pattern": ["AA"],
+            "key": { "A": "minecraft:stick" },
+            "result": { "id": "minecraft:diamond", "count": 1 }
+        },
+        {
+            "action": "add_recipe",
+            "type": "minecraft:crafting_shaped",
+            "pattern": ["AA"],
+            "key": { "B": "minecraft:dirt" },
+            "result": { "id": "minecraft:emerald", "count": 1 }
+        }
+    ]"#;
+    let shaped_diags = idx_21_4.lint(rrec_path, rrec_bad_shaped);
+    assert!(
+        shaped_diags.iter().any(|d| d.message.contains("doesn't define \"A\""))
+            && shaped_diags.iter().any(|d| d.message.contains("doesn't use \"B\"")),
+        "expected per-recipe pattern/key mismatch errors, got: {shaped_diags:?}"
+    );
+
+    // Unknown action and missing required keys in replace_input / prevent_repair
+    let rrec_bad = r#"[
+        { "action": "not_an_action" },
+        { "action": "prevent_repair" },
+        { "action": "replace_input", "target": "minecraft:stick" }
+    ]"#;
+    let rrec_bad_diags = idx_21_4.lint(rrec_path, rrec_bad);
+    assert!(rrec_bad_diags.len() >= 3, "expected action + missing target + missing replacement diagnostics: {rrec_bad_diags:?}");
+
+    // Standalone recipe (including datapack-mirrored path with legacy `recipes/` on 1.21.4!)
+    let standalone_brewing = r#"{
+        "type": "minecraft:brewing",
+        "input": {
+            "item": "minecraft:potion",
+            "potion_contents": { "potions": "minecraft:awkward" }
+        },
+        "reagent": { "item": "minecraft:turtle_helmet" },
+        "output": {
+            "id": "minecraft:potion",
+            "components": {
+                "minecraft:potion_contents": { "potion": "minecraft:turtle_master" }
+            }
+        }
+    }"#;
+    let brew_diags = idx_21_4.lint("config/reliable_recipes/data/minecraft/recipes/turtle_brew.json", standalone_brewing);
+    assert!(brew_diags.is_empty(), "standalone brewing recipe failed: {brew_diags:?}");
+
+    // Backported crafting_transmute on 1.21.1 (must work in both config/reliable_recipes and data/recipe!)
+    let transmute_21_1 = r#"{
+        "type": "minecraft:crafting_transmute",
+        "category": "misc",
+        "input": { "item": "minecraft:shulker_box" },
+        "material": { "item": "minecraft:red_dye" },
+        "material_count": 1,
+        "result": { "id": "minecraft:red_shulker_box", "count": 1 }
+    }"#;
+    let transmute_diags = idx_21_1.lint("data/pack/recipe/dye_shulker.json", transmute_21_1);
+    assert!(transmute_diags.is_empty(), "backported crafting_transmute on 1.21.1 failed: {transmute_diags:?}");
+
+    // Mod config (`config/reliable_recipes.json`)
+    let rrec_mod_cfg = r#"{ "showToast": true, "devMode": false, "ignoredTags": ["c:foods"] }"#;
+    assert!(idx_21_4.lint("config/reliable_recipes.json", rrec_mod_cfg).is_empty());
+
+    // Action-dispatched key completions inside replace_input
+    let rrec_comp_src = r#"[ { "action": "replace_input", "" } ]"#;
+    let rrec_cursor = rrec_comp_src.find("\"\"").unwrap() + 1;
+    let rrec_keys: Vec<String> = idx_21_4.complete(rrec_path, rrec_comp_src, rrec_cursor).items.into_iter().map(|i| i.label).collect();
+    assert!(
+        rrec_keys.contains(&"target".to_string()) && rrec_keys.contains(&"replacement".to_string()) && !rrec_keys.contains(&"material".to_string()),
+        "replace_input keys: {rrec_keys:?}"
+    );
+}

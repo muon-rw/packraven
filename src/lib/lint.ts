@@ -29,7 +29,6 @@ const recheck = StateEffect.define<null>()
 export function lintFor(path: string, onPaused: () => void): Extension {
   const check = checkFor(path)
   if (!check) return []
-  const offThread = isDatapackJson(path)
   let paused = false
   let forced = false
   const source = async (view: EditorView) => {
@@ -39,7 +38,7 @@ export function lintFor(path: string, onPaused: () => void): Extension {
     const run = await check
     const started = performance.now()
     const diagnostics = await run(doc)
-    if (!offThread && !paused && performance.now() - started > SLOW_CHECK_MS) {
+    if (!isDatapackJson(path) && !paused && performance.now() - started > SLOW_CHECK_MS) {
       paused = true
       onPaused()
     }
@@ -62,7 +61,9 @@ function checkFor(path: string): Check | Promise<Check> | null {
   const ext = name.slice(name.lastIndexOf('.') + 1)
   switch (ext) {
     case 'json':
-      return isDatapackJson(path) ? datapackCheck(path, (doc) => checkJson(doc, false)) : (doc) => checkJson(doc, false)
+      return isDatapackJson(path)
+        ? datapackCheck(path, (doc) => checkJson(doc, false))
+        : maybeDatapackCheck(path, (doc) => checkJson(doc, false))
     case 'jsonc':
       return (doc) => checkJson(doc, true)
     case 'mcmeta':
@@ -126,6 +127,23 @@ function datapackCheck(path: string, local: (doc: Text) => Diagnostic[]): Check 
   return async (doc: Text) => {
     const ok = datapack.status === 'ready' || (await ensureDatapack())
     if (!ok) return local(doc)
+    try {
+      const res = await api.datapackLint(path, doc.toString())
+      return res.map((d) => ({ ...clamp(doc, d.from, Math.max(d.to, d.from + 1)), severity: d.severity, message: d.message }))
+    } catch {
+      return local(doc)
+    }
+  }
+}
+
+// Handles `.json` files outside `data/`/`assets/` (such as `config/reliable_remover/*.json`) whose
+// schemas are discovered dynamically once the pack's mod index is ready.
+function maybeDatapackCheck(path: string, local: (doc: Text) => Diagnostic[]): Check {
+  return async (doc: Text) => {
+    if (datapack.status === 'idle' || datapack.status === 'loading') {
+      await ensureDatapack()
+    }
+    if (!isDatapackJson(path)) return local(doc)
     try {
       const res = await api.datapackLint(path, doc.toString())
       return res.map((d) => ({ ...clamp(doc, d.from, Math.max(d.to, d.from + 1)), severity: d.severity, message: d.message }))

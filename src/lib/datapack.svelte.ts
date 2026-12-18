@@ -19,6 +19,8 @@ export const datapack = $state({
   probeAvailable: false,
   loadMs: 0,
   error: null as string | null,
+  rootFolders: [] as string[],
+  rootFiles: [] as string[],
 })
 
 const RECHECK_AFTER_MS = 15_000
@@ -26,7 +28,7 @@ const RECHECK_AFTER_MS = 15_000
 let loadPromise: Promise<boolean> | null = null
 let lastFailedAt = 0
 
-export function isDatapackJson(path: string): boolean {
+function isStaticDatapackJson(path: string): boolean {
   const norm = path.replace(/\\/g, '/')
   const lower = norm.toLowerCase()
   if (lower === 'pack.mcmeta' || lower.endsWith('/pack.mcmeta')) return true
@@ -36,6 +38,26 @@ export function isDatapackJson(path: string): boolean {
   // Minecraft only loads `.json` data and asset files, so `.jsonc` files get the plain JSON checks.
   if (!lower.endsWith('.json')) return false
   return /(?:^|\/)(?:data\/[^/]+\/[^/]+\/.+|assets\/[^/]+\/.+)\.json$/i.test(norm)
+}
+
+function matchesRootSchemaPath(path: string): boolean {
+  if (!datapack.rootFolders.length && !datapack.rootFiles.length) return false
+  const norm = path.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
+  const lower = norm.toLowerCase()
+  if (!lower.endsWith('.json')) return false
+  for (const exact of datapack.rootFiles) {
+    const clean = exact.toLowerCase().replace(/^(?:\.\/|\/)+|\/+$/g, '')
+    if (lower === clean || (!clean.endsWith('.json') && lower.slice(0, -5) === clean)) return true
+  }
+  for (const folder of datapack.rootFolders) {
+    const clean = folder.toLowerCase().replace(/^(?:\.\/|\/)+|\/+$/g, '')
+    if (clean && lower.startsWith(`${clean}/`)) return true
+  }
+  return false
+}
+
+export function isDatapackJson(path: string): boolean {
+  return isStaticDatapackJson(path) || matchesRootSchemaPath(path)
 }
 
 export function resetDatapack() {
@@ -49,6 +71,8 @@ export function resetDatapack() {
   datapack.probeAvailable = false
   datapack.loadMs = 0
   datapack.error = null
+  datapack.rootFolders = []
+  datapack.rootFiles = []
 }
 
 function failedRecently() {
@@ -64,6 +88,8 @@ export function applyDatapackStatus(info: DatapackStatusInfo): boolean {
   datapack.probeAvailable = info.probeAvailable
   datapack.loadMs = info.loadMs
   datapack.error = info.error
+  datapack.rootFolders = info.rootFolders ?? []
+  datapack.rootFiles = info.rootFiles ?? []
   if (!info.available) {
     datapack.status = info.error ? 'error' : 'unavailable'
     lastFailedAt = Date.now()
@@ -211,9 +237,11 @@ function completionSource(path: string) {
       if (!word || word.from === word.to) return null
     }
     if (datapack.status !== 'ready') {
+      if (!isDatapackJson(path) && !context.explicit) return null
       const ok = await ensureDatapack()
       if (!ok) return null
     }
+    if (!isDatapackJson(path)) return null
     const text = context.state.doc.toString()
     const sel = context.state.selection.main
     const str = stringContextAt(context.state)
@@ -280,6 +308,7 @@ function completionSource(path: string) {
 
 function hoverSource(path: string) {
   return async (view: EditorView, pos: number): Promise<Tooltip | null> => {
+    if (!isDatapackJson(path)) return null
     if (datapack.status !== 'ready' && !(await ensureDatapack())) return null
     const hover = await api.datapackHover(path, view.state.doc.toString(), pos).catch(() => null)
     if (!hover || (!hover.signature && !hover.docs)) return null
@@ -293,10 +322,12 @@ function hoverSource(path: string) {
 }
 
 export function datapackExtensions(path: string, readOnly = false): Extension[] {
-  if (!isDatapackJson(path)) return []
+  // Attach to all `.json` files as well so root-level mod config schemas (discovered once
+  // `datapackStatus` loads) activate without reopening tabs.
+  if (!isDatapackJson(path) && !path.toLowerCase().endsWith('.json')) return []
   const hover = hoverTooltip(hoverSource(path), { hoverTime: 350 })
   if (readOnly) {
-    queueMicrotask(() => void ensureDatapack())
+    if (isDatapackJson(path)) queueMicrotask(() => void ensureDatapack())
     return [hover]
   }
   const warmPlugin = ViewPlugin.fromClass(
@@ -305,6 +336,7 @@ export function datapackExtensions(path: string, readOnly = false): Extension[] 
       private dismissedString: { from: number; to: number } | null = null
 
       constructor(private view: EditorView) {
+        if (!isDatapackJson(path)) return
         queueMicrotask(() => {
           ensureDatapack().then((ok) => {
             if (!ok || this.destroyed || !this.view.hasFocus || completionStatus(this.view.state) != null) return
@@ -314,6 +346,7 @@ export function datapackExtensions(path: string, readOnly = false): Extension[] 
       }
 
       update(update: ViewUpdate) {
+        if (!isDatapackJson(path)) return
         // An auto-trigger whose source never ran must not mark your next request as automatic too.
         if (update.docChanged || update.selectionSet) autoTriggeredViews.delete(update.view)
         if (update.docChanged) {

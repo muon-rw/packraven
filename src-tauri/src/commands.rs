@@ -196,6 +196,7 @@ pub struct Overview {
     behind: u32,
     incoming: Option<ModCounts>,
     changed: Vec<String>,
+    open_tasks: usize,
     last_tag: Option<String>,
     /// The version the last release tag belongs to, which isn't always the tag without its v.
     last_version: Option<String>,
@@ -343,12 +344,19 @@ pub fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
     let mod_list = state.mod_list.lock().unwrap().clone();
     let mod_list = if crate::setup::same_dir(&mod_list.dir, &pack.dir) { mod_list } else { Default::default() };
     let pack_data = state.pack_data();
-    let ((ahead, behind), last_tag, branch, changed) = std::thread::scope(|scope| {
+    let ((ahead, behind), last_tag, branch, changed, open_tasks) = std::thread::scope(|scope| {
         let ab = scope.spawn(|| git::ahead_behind(&pack.dir).unwrap_or((0, 0)));
         let tag = scope.spawn(|| git::last_release_tag(&pack.dir));
         let branch = scope.spawn(|| git::branch(&pack.dir));
         let changed = scope.spawn(|| git::changed_files(&pack.dir));
-        (ab.join().unwrap_or((0, 0)), tag.join().unwrap_or(None), branch.join().unwrap_or(None), changed.join().unwrap_or_default())
+        let open_tasks = scope.spawn(|| crate::tasks::open_count(&pack.dir));
+        (
+            ab.join().unwrap_or((0, 0)),
+            tag.join().unwrap_or(None),
+            branch.join().unwrap_or(None),
+            changed.join().unwrap_or_default(),
+            open_tasks.join().unwrap_or(0),
+        )
     });
     let cache = (pack.config.targets_curseforge() || pack.config.targets_modrinth()).then(|| MetadataCache::load_shared(&state.cache_path()));
     let empty_cache = MetadataCache::default();
@@ -381,6 +389,7 @@ pub fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
         behind,
         incoming: if behind > 0 { incoming_mods(&pack.dir) } else { None },
         changed,
+        open_tasks,
         last_version: last_tag.as_deref().map(|tag| publish::version_of_tag(tag, &releases)),
         last_tag,
         dev_jars: export::local_dev_jars(&pack),

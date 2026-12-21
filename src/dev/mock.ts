@@ -4,8 +4,9 @@
 import demoFixtures from './demo-fixtures.json'
 import defaultServerReadme from '../../src-tauri/resources/server-readme.txt?raw'
 import { changedParts } from '../lib/fileNames'
+import { matchesVersionFilter } from '../lib/taskHelpers'
 import { showcase, showcaseComplete, showcaseMedia, showcasePreflight, showcaseServerIcon, showcaseTile, showcaseDir, showcaseFile, showcaseHover, showcaseJarDir, showcaseLint, showcaseProbejsComplete } from './showcase'
-import type { ChangelogType, PendingStep, Platform, ReleaseStatus, ServerPackUpload, UpdateType } from '../lib/api'
+import type { ChangelogType, NewTask, PendingStep, Platform, ReleaseStatus, ServerPackUpload, Task, TaskBoard, TaskColumn, TaskPatch, UpdateType } from '../lib/api'
 
 // Add `?scenario=` to the URL to put the pack in one of the states we review the UI in.
 const scenarios = {
@@ -699,6 +700,277 @@ const packLoaderIds = { paxi: [418881, 515708, 1015157], openloader: [354339], g
 // folder there as a pack, and pretend options.txt turns on only Raven's Resources.
 const enabledResourcePacks = new Set(["Raven's Resources"])
 
+function normalizeMockVersion(value: string | null | undefined): string | null {
+  if (!value) return null
+  const trimmed = value.trim().replace(/^v/i, '').trim()
+  return trimmed || null
+}
+
+let mockTaskSyncedAt = Date.now() - 18_000
+let mockTaskUnpushed = 0
+let mockColumns: TaskColumn[] = [
+  { id: 'todo', title: 'To do', done: false },
+  { id: 'doing', title: 'In progress', done: false },
+  { id: 'done', title: 'Done', done: true },
+]
+const mockCollaborators = ['muon-rw', 'kestrel', 'rowan']
+const mockNow = Date.now()
+const mockPriorityRank = { critical: 0, high: 1, normal: 2, low: 3 } as const
+const mockIsDone = (status: string) => mockColumns.find((c) => c.id === status)?.done ?? status === 'done'
+const mockTasks: Task[] =
+  scenario === 'empty'
+    ? []
+    : scenario === 'ready'
+      ? [
+          {
+            id: '019500000101-7f2a',
+            code: '#7f2a',
+            title: 'Audit FTB Quests chapter 3 rewards for multiplayer scaling',
+            notes: 'Deferred until after the next release.',
+            status: 'todo',
+            priority: 'normal',
+            tags: ['balance', 'content'],
+            targetVersion: null,
+            assignee: null,
+            order: 'n',
+            links: [{ kind: 'file', target: 'config/ftbquests/quests/chapters/' }],
+            subtasks: [],
+            changelogged: false,
+            archived: false,
+            createdBy: 'muon-rw',
+            createdAt: mockNow - 86_400_000,
+            updatedAt: mockNow - 3_600_000,
+          },
+          {
+            id: '019500000102-8b3c',
+            code: '#8b3c',
+            title: 'Rebalance early iron & leather armor tiers',
+            notes: 'Smoothed progression gap between leather and iron in early dungeons.',
+            status: 'done',
+            priority: 'normal',
+            tags: ['balance'],
+            targetVersion: fx.version,
+            assignee: 'kestrel',
+            order: 'o',
+            links: [],
+            subtasks: [],
+            changelogged: true,
+            archived: false,
+            createdBy: 'kestrel',
+            createdAt: mockNow - 172_800_000,
+            updatedAt: mockNow - 7_200_000,
+          },
+        ]
+      : [
+          {
+            id: '019500000001-4a9e',
+            code: '#4a9e',
+            title: 'Fix dedicated server crash from Sound Physics Remastered',
+            notes: 'Dedicated server threw NoClassDefFoundError on a client class during chunk sound tick. Added client-only override in Server; needs a 10-minute test run with two clients.',
+            status: 'doing',
+            priority: 'critical',
+            tags: ['bug'],
+            targetVersion: fx.version,
+            assignee: 'muon-rw',
+            order: 'n',
+            links: [
+              { kind: 'mod', target: 'Sound Physics Remastered' },
+              { kind: 'file', target: 'packraven.toml' },
+            ],
+            subtasks: [
+              { id: 's1', text: 'Mark mod as client-only in Server overrides', done: true },
+              { id: 's2', text: 'Rebuild server pack and boot offline test server', done: true },
+              { id: 's3', text: 'Join with test client and verify cave reverb still works', done: false },
+            ],
+            changelogged: false,
+            archived: false,
+            createdBy: 'muon-rw',
+            createdAt: mockNow - 86_400_000 * 2,
+            updatedAt: mockNow - 900_000,
+          },
+          {
+            id: '019500000002-9c12',
+            code: '#9c12',
+            title: 'Resolve duplicate Iris Shaders jar in mods folder',
+            notes: 'CurseForge rejects uploads when two versions of the same mod exist in mods/. Keep iris-neoforge-1.8.1.jar and drop the older copy.',
+            status: 'todo',
+            priority: 'critical',
+            tags: ['bug'],
+            targetVersion: fx.version,
+            assignee: null,
+            order: 'n',
+            links: [{ kind: 'mod', target: 'Iris Shaders' }],
+            subtasks: [],
+            changelogged: false,
+            archived: false,
+            createdBy: 'rowan',
+            createdAt: mockNow - 86_400_000,
+            updatedAt: mockNow - 1_800_000,
+          },
+          {
+            id: '019500000003-2d71',
+            code: '#2d71',
+            title: 'Rebalance End dragon & bastion loot tables',
+            notes: 'Mythic Apotheosis drops from the dragon let players skip mid-tier progression. Swap for arcane essence and replace vanilla netherite template in bastions.',
+            status: 'doing',
+            priority: 'high',
+            tags: ['balance'],
+            targetVersion: fx.version,
+            assignee: 'kestrel',
+            order: 'o',
+            links: [{ kind: 'file', target: 'kubejs/server_scripts/end_loot.js' }],
+            subtasks: [
+              { id: 's4', text: 'Remove mythic material from ender_dragon table', done: true },
+              { id: 's5', text: 'Tune bastion_treasure mold weights', done: false },
+              { id: 's6', text: 'Check JEI loot preview in-game', done: false },
+            ],
+            changelogged: false,
+            archived: false,
+            createdBy: 'kestrel',
+            createdAt: mockNow - 86_400_000 * 3,
+            updatedAt: mockNow - 3_600_000,
+          },
+          {
+            id: '019500000004-6f08',
+            code: '#6f08',
+            title: "Add KubeJS recipe bridge for Create brass & Iron's Spells",
+            notes: 'Allow pressing arcane ingots on a mechanical press so magic and tech paths connect in chapter 2.',
+            status: 'doing',
+            priority: 'normal',
+            tags: ['content'],
+            targetVersion: fx.version,
+            assignee: 'muon-rw',
+            order: 'p',
+            links: [{ kind: 'file', target: 'kubejs/server_scripts/recipes_bridge.js' }],
+            subtasks: [
+              { id: 's7', text: 'Add mechanical press recipe', done: true },
+              { id: 's8', text: 'Verify no recipe ID conflicts in server log', done: false },
+            ],
+            changelogged: false,
+            archived: false,
+            createdBy: 'muon-rw',
+            createdAt: mockNow - 86_400_000 * 2,
+            updatedAt: mockNow - 5_400_000,
+          },
+          {
+            id: '019500000005-b14c',
+            code: '#b14c',
+            title: `Draft ${fx.version} highlights & Discord announcement copy`,
+            notes: 'Summarize new End dragon fights, early armor rebalance, and server pack availability.',
+            status: 'todo',
+            priority: 'normal',
+            tags: ['content'],
+            targetVersion: fx.version,
+            assignee: 'rowan',
+            order: 'o',
+            links: [{ kind: 'file', target: 'changelog.md' }],
+            subtasks: [],
+            changelogged: false,
+            archived: false,
+            createdBy: 'rowan',
+            createdAt: mockNow - 43_200_000,
+            updatedAt: mockNow - 7_200_000,
+          },
+          {
+            id: '019500000006-e3a0',
+            code: '#e3a0',
+            title: 'Profile Sodium 0.6.15 beta frametimes with Complementary Unbound',
+            notes: 'Check water reflections and chunk border flicker before moving off Sodium 0.6.13.',
+            status: 'todo',
+            priority: 'high',
+            tags: ['performance', 'bug'],
+            targetVersion: fx.version,
+            assignee: 'rowan',
+            order: 'p',
+            links: [{ kind: 'mod', target: 'Sodium' }],
+            subtasks: [
+              { id: 's9', text: 'Launch client with Complementary Unbound enabled', done: true },
+              { id: 's10', text: 'Fly across 3 biomes and check frametime stability', done: false },
+            ],
+            changelogged: false,
+            archived: false,
+            createdBy: 'muon-rw',
+            createdAt: mockNow - 86_400_000,
+            updatedAt: mockNow - 2_400_000,
+          },
+          {
+            id: '019500000007-5c2b',
+            code: '#5c2b',
+            title: 'Audit FTB Quests chapter 3 rewards for multiplayer scaling',
+            notes: 'Deferred so it does not hold up the current build.',
+            status: 'todo',
+            priority: 'low',
+            tags: ['balance', 'content'],
+            targetVersion: null,
+            assignee: null,
+            order: 'q',
+            links: [{ kind: 'file', target: 'config/ftbquests/quests/chapters/' }],
+            subtasks: [],
+            changelogged: false,
+            archived: false,
+            createdBy: 'kestrel',
+            createdAt: mockNow - 86_400_000 * 4,
+            updatedAt: mockNow - 86_400_000,
+          },
+          {
+            id: '019500000008-1e7f',
+            code: '#1e7f',
+            title: 'Rebalance early iron & leather armor tiers',
+            notes: 'Smoothed progression gap between leather and iron in early dungeons.',
+            status: 'done',
+            priority: 'normal',
+            tags: ['balance'],
+            targetVersion: fx.version,
+            assignee: 'kestrel',
+            order: 'n',
+            links: [{ kind: 'file', target: 'kubejs/startup_scripts/armor_tiers.js' }],
+            subtasks: [],
+            changelogged: true,
+            archived: false,
+            createdBy: 'kestrel',
+            createdAt: mockNow - 86_400_000 * 5,
+            updatedAt: mockNow - 86_400_000 * 2,
+          },
+          {
+            id: '019500000009-3b8d',
+            code: '#3b8d',
+            title: 'Trim unused EMI recipe categories from 0.0.9',
+            notes: 'Completed and archived from the previous release.',
+            status: 'done',
+            priority: 'low',
+            tags: ['performance'],
+            targetVersion: '0.0.9',
+            assignee: 'muon-rw',
+            order: 'o',
+            links: [],
+            subtasks: [],
+            changelogged: true,
+            archived: true,
+            createdBy: 'muon-rw',
+            createdAt: mockNow - 86_400_000 * 14,
+            updatedAt: mockNow - 86_400_000 * 10,
+          },
+        ]
+
+function mockTaskBoard(): TaskBoard {
+  const collaborators = [...new Set([...mockCollaborators, ...mockTasks.map((t) => t.assignee).filter((a): a is string => !!a)])]
+  return {
+    columns: structuredClone(mockColumns),
+    tasks: structuredClone(mockTasks).sort((a, b) => a.order.localeCompare(b.order) || a.createdAt - b.createdAt),
+    collaborators,
+    me: 'muon-rw',
+    sync: {
+      hasGit: true,
+      hasRemote: scenario !== 'empty',
+      remoteName: scenario !== 'empty' ? 'origin' : null,
+      unpushed: mockTaskUnpushed,
+      syncedAt: scenario !== 'empty' ? mockTaskSyncedAt : null,
+      offline: false,
+      error: null,
+    },
+  }
+}
+
 function packFolder(path: string, canCreate = true) {
   const isPack = (e: MockEntry) => e.isDir && (path === 'resourcepacks' || listDir(e.path).some((f) => f.name === 'pack.mcmeta'))
   const packs = fx.dirs[path] ? listDir(path).filter((e) => isPack(e) || /\.zip$/i.test(e.name)) : []
@@ -1282,6 +1554,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
       behind: 0,
       incoming: null,
       changed: fx.changed,
+      openTasks: mockTasks.filter((t) => !t.archived && !mockIsDone(t.status)).length,
       lastVersion: releases.at(-1)?.version ?? null,
       lastTag: releases.at(-1) ? `v${releases.at(-1)!.version}` : null,
       devJars: scenario === 'dirty' ? ['raven_core-dev.jar'] : [],
@@ -1401,6 +1674,140 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     incoming: { added: 1, updated: 3, removed: 0 },
     conflicts: [{ name: 'sodium-neoforge-0.6.13.jar', mine: 'sodium-neoforge-0.6.14.jar', theirs: 'sodium-neoforge-0.6.15.jar' }],
   }),
+  tasks_load: () => mockTaskBoard(),
+  tasks_sync: () => {
+    mockTaskSyncedAt = Date.now()
+    mockTaskUnpushed = 0
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  task_create: (a) => {
+    const input = a.input as NewTask
+    const title = input.title.trim()
+    if (!title) throw 'Write a task title first.'
+    const now = Date.now()
+    const hex = Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .padStart(4, '0')
+    const task: Task = {
+      id: `${now.toString(16)}-${hex}`,
+      code: `#${hex}`,
+      title,
+      notes: (input.notes ?? '').trim(),
+      status: input.status && mockColumns.some((c) => c.id === input.status) ? input.status : mockColumns.find((c) => !c.done)?.id ?? 'todo',
+      priority: input.priority ?? 'normal',
+      tags: [...new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))],
+      targetVersion: normalizeMockVersion(input.targetVersion ?? null),
+      assignee: input.assignee?.trim() || null,
+      order: `z${mockTasks.length.toString().padStart(3, '0')}`,
+      links: input.links ?? [],
+      subtasks: (input.subtasks ?? []).map((text, i) => ({ id: `${hex}-${i}`, text, done: false })),
+      changelogged: false,
+      archived: false,
+      createdBy: 'muon-rw',
+      createdAt: now,
+      updatedAt: now,
+    }
+    mockTasks.push(task)
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return { task, board: mockTaskBoard() }
+  },
+  task_update: (a) => {
+    const id = String(a.id)
+    const patch = a.patch as TaskPatch
+    const task = mockTasks.find((t) => t.id === id)
+    if (!task) throw `Task ${id} wasn't found.`
+    if (patch.title !== undefined) task.title = patch.title.trim()
+    if (patch.notes !== undefined) task.notes = patch.notes
+    if (patch.status !== undefined) task.status = patch.status
+    if (patch.priority !== undefined) task.priority = patch.priority
+    if (patch.tags !== undefined) task.tags = [...new Set(patch.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))]
+    if ('targetVersion' in patch) task.targetVersion = normalizeMockVersion(patch.targetVersion ?? null)
+    if ('assignee' in patch) task.assignee = patch.assignee?.trim() || null
+    if (patch.order !== undefined) task.order = patch.order
+    if (patch.links !== undefined) task.links = patch.links
+    if (patch.subtasks !== undefined) {
+      task.subtasks = patch.subtasks
+        .filter((s) => s.text.trim())
+        .map((s, idx) => ({ id: s.id || `sub-${Date.now()}-${idx}`, text: s.text.trim(), done: s.done }))
+    }
+    if (patch.changelogged !== undefined) task.changelogged = patch.changelogged
+    if (patch.archived !== undefined) task.archived = patch.archived
+    task.updatedAt = Date.now()
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  task_delete: (a) => {
+    const id = String(a.id)
+    const idx = mockTasks.findIndex((t) => t.id === id)
+    if (idx >= 0) mockTasks.splice(idx, 1)
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  tasks_defer: (a) => {
+    const ids = a.ids as string[]
+    const target = normalizeMockVersion((a.targetVersion as string | null) ?? null)
+    for (const task of mockTasks) {
+      if (ids.includes(task.id)) {
+        task.targetVersion = target
+        task.updatedAt = Date.now()
+      }
+    }
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  tasks_archive: (a) => {
+    const ids = a.ids as string[]
+    const archived = Boolean(a.archived)
+    for (const task of mockTasks) {
+      if (ids.includes(task.id)) {
+        task.archived = archived
+        task.updatedAt = Date.now()
+      }
+    }
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  tasks_set_columns: (a) => {
+    const cols = (a.columns as TaskColumn[])
+      .map((c) => ({ id: String(c.id), title: String(c.title).trim(), done: Boolean(c.done) }))
+      .filter((c) => c.title)
+    if (cols.length) {
+      mockColumns = cols
+      const valid = new Set(mockColumns.map((c) => c.id))
+      const fallback = mockColumns.find((c) => !c.done)?.id ?? mockColumns[0].id
+      for (const task of mockTasks) {
+        if (!valid.has(task.status)) task.status = fallback
+      }
+    }
+    mockTaskSyncedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
+  tasks_for_version: (a) => {
+    const wanted = normalizeMockVersion(String(a.version ?? ''))
+    if (!wanted) return []
+    return mockTasks
+      .filter((t) => !t.archived && !mockIsDone(t.status) && matchesVersionFilter(t.targetVersion, wanted, false))
+      .sort((a, b) => mockPriorityRank[a.priority] - mockPriorityRank[b.priority] || a.order.localeCompare(b.order))
+  },
+  task_add_to_changelog: (a) => {
+    const task = mockTasks.find((t) => t.id === String(a.id))
+    if (!task) throw `Task ${a.id} wasn't found.`
+    const bullet = `- ${task.title.trim()}`
+    if (!notes.split('\n').some((l) => l.trim() === bullet)) {
+      notes = `${notes}${notes && !notes.endsWith('\n') ? '\n' : ''}${bullet}\n`
+    }
+    task.changelogged = true
+    task.updatedAt = Date.now()
+    emit('tasks-changed', null)
+    return mockTaskBoard()
+  },
   get_pack_config: () => config,
   // The real backend reclassifies every mod; the mock only settles the one you changed.
   set_side_override: (a) => {

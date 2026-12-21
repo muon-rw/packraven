@@ -130,6 +130,8 @@ export function describePresence(overview: Overview | null): PresenceActivity {
       }
       return same('Reviewing Git changes')
     }
+    case 'tasks':
+      return same('Planning pack tasks')
     case 'server': {
       if (serverView.tab === 'properties') return { specific: 'Editing server.properties', generic: 'Configuring the server' }
       if (serverView.tab === 'startup') return same('Configuring server startup')

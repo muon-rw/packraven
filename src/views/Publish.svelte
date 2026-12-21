@@ -1,9 +1,12 @@
 <script lang="ts">
   import Notice from '../components/Notice.svelte'
   import { onMount, tick } from 'svelte'
+  import { listen } from '@tauri-apps/api/event'
   import { ask } from '@tauri-apps/plugin-dialog'
   import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
-  import { api, changelogFitNote, errorText, type AbortReleaseResult, type FileState, type OverrideFileView, type Overview, type PackConfig, type PackFile, type PublishedTo, type ServerPackUpload, type UnfinishedRelease, type Untested, type UpdateCheckerSetup, type UpdateType, type UploadNames } from '../lib/api'
+  import { api, changelogFitNote, errorText, type AbortReleaseResult, type FileState, type OverrideFileView, type Overview, type PackConfig, type PackFile, type PublishedTo, type ServerPackUpload, type Task, type TaskColumn, type UnfinishedRelease, type Untested, type UpdateCheckerSetup, type UpdateType, type UploadNames } from '../lib/api'
+  import { DEFAULT_COLUMNS, columnTitle, deferSuggestions, isEarlierVersion, normalizeVersion, priorityMeta } from '../lib/taskHelpers'
+  import { tasksCache } from '../lib/tasksCache.svelte'
   import { job, onJobEnd, testState } from '../lib/jobs.svelte'
   import RenderedChangelog from '../components/RenderedChangelog.svelte'
   import AnnouncementImages from '../components/AnnouncementImages.svelte'
@@ -24,6 +27,7 @@
     overview,
     onchange,
     onchanges,
+    ontasks,
     onsettings,
     onreleases,
     onrun,
@@ -33,6 +37,7 @@
     overview: Overview | null
     onchange: () => void
     onchanges: () => void
+    ontasks: () => void
     onsettings: () => void
     onreleases: () => void
     onrun: () => void
@@ -53,6 +58,10 @@
       const restore = !!(panel && document.activeElement && panel.contains(document.activeElement))
       discordPreviewOpen = false
       if (restore) document.querySelector<HTMLElement>('button[aria-controls="discord-preview"]')?.focus({ preventScroll: true })
+      return true
+    }
+    if (versionTasksExpanded) {
+      versionTasksExpanded = false
       return true
     }
     const openGroups = Object.keys(groupsOpen).filter((k) => groupsOpen[k])
@@ -99,6 +108,12 @@
   let problems: string[] = $state([])
   let exportWarnings: string[] = $state([])
   let untested = $state<Untested | null>(null)
+  let versionTasks = $state<Task[]>([])
+  let taskColumns = $state<TaskColumn[]>(DEFAULT_COLUMNS)
+  let versionTasksExpanded = $state(false)
+  let deferTarget = $state('')
+  let deferringTasks = $state(false)
+  let taskActionError = $state<string | null>(null)
   let checking = $state(true)
   // The first check fills in most of the view, so until it lands we say what's happening at the top.
   let checkedOnce = $state(false)
@@ -315,18 +330,36 @@
   }
 
   onMount(() => {
+    let active = true
     loadChangelog()
     loadUnfinished()
     loadPackSettings()
+    if (tasksCache.board?.sync.hasRemote !== false) {
+      api.tasksSync(false).then(
+        (b) => {
+          if (!active) return
+          taskColumns = b.columns
+          loadVersionTasks()
+        },
+        () => {},
+      )
+    }
+    const unlistenTasks = listen('tasks-changed', () => {
+      if (active) loadVersionTasks()
+    })
     api.updateCheckerSetup().then(
-      (setup) => (updateChecker = setup),
-      () => (updateChecker = null),
+      (setup) => active && (updateChecker = setup),
+      () => active && (updateChecker = null),
     )
-    api.getPendingAnnouncementImages().then((images) => (announcementImages = images), () => {})
+    api.getPendingAnnouncementImages().then((images) => active && (announcementImages = images), () => {})
     api.getSettings().then(
-      (s) => (identity = [s.gitName.trim(), s.gitEmail.trim() && `<${s.gitEmail.trim()}>`].filter(Boolean).join(' ') || null),
-      () => (identity = null),
+      (s) => active && (identity = [s.gitName.trim(), s.gitEmail.trim() && `<${s.gitEmail.trim()}>`].filter(Boolean).join(' ') || null),
+      () => active && (identity = null),
     )
+    return () => {
+      active = false
+      unlistenTasks.then((stop) => stop())
+    }
   })
 
   // Keep config and webhook fresh when Pack settings saves in an adjacent split pane.
@@ -417,6 +450,100 @@
   let trimmed = $derived(overview?.version?.trim() ?? '')
   let defaultMessage = $derived(`Release ${trimmed}`)
   let uncommitted = $derived(overview?.changed ?? [])
+  let deferChoices = $derived(deferSuggestions(trimmed))
+  let normalizedDeferTarget = $derived(normalizeVersion(deferTarget))
+  let deferTargetsCurrent = $derived(
+    !!trimmed &&
+      !!normalizedDeferTarget &&
+      (normalizedDeferTarget === normalizeVersion(trimmed) || isEarlierVersion(normalizedDeferTarget, trimmed)),
+  )
+  let versionCriticalCount = $derived(versionTasks.filter((t) => t.priority === 'critical').length)
+  let versionHighCount = $derived(versionTasks.filter((t) => t.priority === 'high').length)
+  let versionEarlierCount = $derived(versionTasks.filter((t) => isEarlierVersion(t.targetVersion, trimmed)).length)
+  let versionPrioritySummary = $derived.by(() => {
+    const parts: string[] = []
+    if (versionCriticalCount > 0) parts.push(`${versionCriticalCount} critical`)
+    if (versionHighCount > 0) parts.push(`${versionHighCount} high`)
+    if (versionEarlierCount > 0) parts.push(`${versionEarlierCount} from earlier`)
+    return parts.join(', ')
+  })
+
+  function loadVersionTasks(version = trimmed) {
+    if (!version) {
+      versionTasks = []
+      return
+    }
+    if (tasksCache.board?.columns.length) {
+      taskColumns = tasksCache.board.columns
+    } else {
+      api.tasksLoad().then((b) => (taskColumns = b.columns), () => {})
+    }
+    api.tasksForVersion(version).then(
+      (list) => {
+        if (version === trimmed) versionTasks = list
+      },
+      () => {
+        if (version === trimmed) versionTasks = []
+      },
+    )
+  }
+
+  let seededDeferFor = ''
+  $effect(() => {
+    const ver = trimmed
+    loadVersionTasks(ver)
+    if (ver && ver !== seededDeferFor) {
+      seededDeferFor = ver
+      deferTarget = deferSuggestions(ver)[0] ?? ''
+    }
+  })
+
+  async function restoreTaskNoticeFocus() {
+    await tick()
+    const target = document.getElementById('version-tasks-title') ?? document.getElementById('checks-title')
+    target?.focus({ preventScroll: true })
+  }
+
+  async function deferVersionTasks(ids: string[], target: string | null) {
+    if (!ids.length || deferTargetsCurrent) return
+    deferringTasks = true
+    taskActionError = null
+    try {
+      const board = await api.tasksDefer(ids, normalizeVersion(target))
+      taskColumns = board.columns
+      versionTasks = versionTasks.filter((t) => !ids.includes(t.id))
+      onchange()
+      await restoreTaskNoticeFocus()
+      if (board.sync.hasRemote) void api.tasksSync(true).catch(() => {})
+    } catch (e) {
+      taskActionError = errorText(e)
+    } finally {
+      deferringTasks = false
+    }
+  }
+
+  async function markVersionTaskDone(id: string) {
+    deferringTasks = true
+    taskActionError = null
+    try {
+      const doneCol = taskColumns.find((c) => c.done)?.id ?? 'done'
+      const board = await api.taskUpdate(id, { status: doneCol })
+      taskColumns = board.columns
+      versionTasks = versionTasks.filter((t) => t.id !== id)
+      onchange()
+      await restoreTaskNoticeFocus()
+      if (board.sync.hasRemote) void api.tasksSync(true).catch(() => {})
+    } catch (e) {
+      taskActionError = errorText(e)
+    } finally {
+      deferringTasks = false
+    }
+  }
+
+  function openVersionTasks() {
+    nav.tasksTarget = trimmed || null
+    ontasks()
+  }
 
   // Derive a primitive key so background overview refreshes with unchanged inputs don't re-run preflight.
   let preflightKey = $derived(
@@ -613,6 +740,9 @@
       announces ? `Post to Discord once ${approvalWait}${rolePing ? ', pinging the role' : ''}${attachedImages ? `, with ${attachedImages}` : ''}.` : null,
       checkerRepo && chosenUpdateType ? `Add it to ${repoName(checkerRepo)} on GitHub as ${asUpdateType(chosenUpdateType)} once ${approvalWait}, so players see it in game.` : null,
       checkerRepo && !chosenUpdateType ? `Leave it out of ${repoName(checkerRepo)}, so players won't be told about it in game.` : null,
+      versionTasks.length
+        ? `${versionTasks.length === 1 ? '1 task is' : `${versionTasks.length} tasks are`} still open for ${trimmed}${versionPrioritySummary ? ` (${versionPrioritySummary})` : ''}.`
+        : null,
       emptyNotes ? `The changelog on ${platforms} will be empty.` : null,
     ].filter(Boolean)
     const confirmed = await ask(`${consequences.join('\n')}\n\nThis can't be undone.`, {
@@ -1030,12 +1160,114 @@
         </li>
       {/if}
       {#if checkedOnce && !blockers.length && !warnings.length && !checkerProblem}
-        <li class="ok">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" /></svg>
-          Ready to publish
+        <li class={versionCriticalCount > 0 ? 'warn' : 'ok'}>
+          {#if versionCriticalCount > 0}
+            <svg viewBox="0 0 16 16" role="img" aria-label="Warning"><path d="M8 3v6M8 12v1" /></svg>
+            Ready to publish ({versionCriticalCount} critical {versionCriticalCount === 1 ? 'task' : 'tasks'} still open for {trimmed})
+          {:else}
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" /></svg>
+            Ready to publish
+          {/if}
         </li>
       {/if}
     </ul>
+    {#if versionTasks.length}
+      {@const nextLabel = normalizedDeferTarget ?? 'Later'}
+      {@const visibleTasks = versionTasksExpanded ? versionTasks : versionTasks.slice(0, 4)}
+      {@const hiddenTasks = versionTasks.length - visibleTasks.length}
+      <Notice tone="warn" live={false}>
+        <div class="version-tasks">
+          <div class="version-tasks-head">
+            <h4 class="notice-title" id="version-tasks-title" tabindex="-1">
+              {versionTasks.length === 1 ? '1 task is' : `${versionTasks.length} tasks are`} still open for {trimmed}{#if versionPrioritySummary}{' '}({versionPrioritySummary}){/if}
+            </h4>
+            <button type="button" class="link" onclick={openVersionTasks}>Open Tasks</button>
+          </div>
+          <ul class="version-task-list" aria-label="Open tasks for {trimmed}">
+            {#each visibleTasks as task (task.id)}
+              {@const pri = priorityMeta(task.priority)}
+              <li>
+                <span class="vt-main">
+                  {#if pri.tone !== 'none'}<span class="chip {pri.tone}">{pri.label}</span>{/if}
+                  <span class="vt-title">{task.title}</span>
+                  {#if task.targetVersion && isEarlierVersion(task.targetVersion, trimmed)}
+                    <span class="chip mono" title={`Carried over from ${task.targetVersion}`}>{task.targetVersion}</span>
+                  {/if}
+                  {#each task.tags.slice(0, 2) as tag (tag)}
+                    <span class="chip tag">{tag}</span>
+                  {/each}
+                  <span class="muted small">{columnTitle(taskColumns, task.status)}</span>
+                </span>
+                <span class="vt-actions">
+                  <button type="button" class="ghost" disabled={deferringTasks} onclick={() => markVersionTaskDone(task.id)}>
+                    Mark done<span class="visually-hidden"> {task.title}</span>
+                  </button>
+                  <button type="button" class="ghost" disabled={deferringTasks || deferTargetsCurrent} onclick={() => deferVersionTasks([task.id], deferTarget)}>
+                    Defer to {nextLabel}<span class="visually-hidden"> {task.title}</span>
+                  </button>
+                </span>
+              </li>
+            {/each}
+          </ul>
+          {#if hiddenTasks > 0 || (versionTasksExpanded && versionTasks.length > 4)}
+            <div>
+              <button type="button" class="link small" aria-expanded={versionTasksExpanded} onclick={() => (versionTasksExpanded = !versionTasksExpanded)}>
+                {versionTasksExpanded ? 'Show fewer' : `Show ${hiddenTasks} more`}
+              </button>
+            </div>
+          {/if}
+          <div class="defer-bar">
+            <label class="defer-field">
+              <span>Defer target</span>
+              <input
+                bind:value={deferTarget}
+                list="publish-defer-versions"
+                placeholder="Later (unversioned)"
+                disabled={deferringTasks}
+              />
+            </label>
+            <datalist id="publish-defer-versions">
+              {#each deferChoices as choice (choice)}
+                <option value={choice}></option>
+              {/each}
+            </datalist>
+            <div class="defer-quick" role="group" aria-label="Suggested defer targets">
+              {#each deferChoices as choice (choice)}
+                <button
+                  type="button"
+                  class="defer-pill"
+                  aria-pressed={normalizedDeferTarget === choice}
+                  disabled={deferringTasks}
+                  onclick={() => (deferTarget = choice)}
+                >
+                  {choice}
+                </button>
+              {/each}
+              <button
+                type="button"
+                class="defer-pill"
+                aria-pressed={!normalizedDeferTarget}
+                disabled={deferringTasks}
+                onclick={() => (deferTarget = '')}
+              >
+                Later
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={deferringTasks || deferTargetsCurrent}
+              onclick={() => deferVersionTasks(versionTasks.map((t) => t.id), deferTarget)}
+            >
+              Defer {versionTasks.length === 1 ? 'task' : `all ${versionTasks.length}`} to {nextLabel}
+            </button>
+          </div>
+          {#if deferTargetsCurrent}
+            <p class="muted small">Pick a version other than {trimmed}, or choose Later.</p>
+          {/if}
+          {#if taskActionError}<p class="failed small" role="alert">{taskActionError}</p>{/if}
+        </div>
+      </Notice>
+    {/if}
     {#if overview?.modrinthError}
       <Notice tone="warn">
         <p>
@@ -1820,5 +2052,113 @@
   #server-pack-notice,
   #finished-notice {
     border-radius: var(--radius-panel);
+  }
+
+  .version-tasks {
+    display: grid;
+    gap: 10px;
+  }
+
+  .version-tasks-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .version-tasks-head h4 {
+    margin: 0;
+  }
+
+  .version-tasks ul.version-task-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: none;
+    overflow: visible;
+    display: grid;
+    gap: 6px;
+  }
+
+  .version-task-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: var(--radius-control);
+    background: color-mix(in srgb, var(--paper) 65%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn-border) 55%, transparent);
+  }
+
+  .vt-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 260px;
+    flex-wrap: wrap;
+  }
+
+  .vt-title {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .vt-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  .defer-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px 10px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  .defer-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--step--1);
+  }
+
+  .defer-field input {
+    width: 150px;
+    padding: 5px 8px;
+    font-size: var(--step--1);
+  }
+
+  .defer-quick {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .defer-pill {
+    padding: 4px 10px;
+    font-size: var(--step--2);
+    font-weight: 600;
+    border-radius: 999px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--line-strong);
+  }
+
+  .defer-pill:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface);
+  }
+
+  .defer-pill[aria-pressed='true'] {
+    color: var(--ochre-ink);
+    background: var(--here);
+    border-color: var(--here-border);
   }
 </style>

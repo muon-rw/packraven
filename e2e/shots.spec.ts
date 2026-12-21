@@ -99,6 +99,7 @@ for (const zoom of zooms) {
 // dirty scenario, which fills both panes, and follow SHOTS_VIEWS when either view is in it.
 const splits: [View, View][] = [
   ['git', 'files'],
+  ['tasks', 'files'],
   ['mods', 'test'],
   ['changes', 'test'],
   ['server', 'test'],

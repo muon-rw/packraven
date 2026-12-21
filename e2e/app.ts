@@ -8,6 +8,7 @@ export const headings = {
   server: 'Server',
   files: 'Files',
   git: 'Git',
+  tasks: 'Tasks',
   publish: 'Publish',
   releases: 'Releases',
   pack: 'Pack settings',

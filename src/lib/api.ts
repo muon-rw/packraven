@@ -252,6 +252,7 @@ export interface Overview {
   behind: number
   incoming: ModCounts | null
   changed: string[]
+  openTasks: number
   lastTag: string | null
   // The version the last release tag belongs to, which isn't always the tag without its v.
   lastVersion: string | null
@@ -832,6 +833,99 @@ export interface CredentialsView {
   keychain: string
 }
 
+export type TaskPriority = 'critical' | 'high' | 'normal' | 'low'
+export type TaskLinkKind = 'file' | 'mod'
+
+export interface TaskColumn {
+  id: string
+  title: string
+  done: boolean
+}
+
+export interface TaskLink {
+  kind: TaskLinkKind
+  target: string
+}
+
+export interface Subtask {
+  id: string
+  text: string
+  done: boolean
+  deleted?: boolean
+  updatedAt?: number
+}
+
+export interface SubtaskInput {
+  id: string | null
+  text: string
+  done: boolean
+}
+
+export interface Task {
+  id: string
+  code: string
+  title: string
+  notes: string
+  status: string
+  priority: TaskPriority
+  tags: string[]
+  targetVersion: string | null
+  assignee: string | null
+  order: string
+  links: TaskLink[]
+  subtasks: Subtask[]
+  changelogged: boolean
+  archived: boolean
+  createdBy: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TaskSyncStatus {
+  hasGit: boolean
+  hasRemote: boolean
+  remoteName: string | null
+  unpushed: number
+  syncedAt: number | null
+  offline: boolean
+  error: string | null
+}
+
+export interface TaskBoard {
+  columns: TaskColumn[]
+  tasks: Task[]
+  collaborators: string[]
+  me: string | null
+  sync: TaskSyncStatus
+}
+
+export interface NewTask {
+  title: string
+  notes?: string
+  status?: string
+  priority?: TaskPriority
+  tags?: string[]
+  targetVersion?: string | null
+  assignee?: string | null
+  links?: TaskLink[]
+  subtasks?: string[]
+}
+
+export interface TaskPatch {
+  title?: string
+  notes?: string
+  status?: string
+  priority?: TaskPriority
+  tags?: string[]
+  targetVersion?: string | null
+  assignee?: string | null
+  order?: string
+  links?: TaskLink[]
+  subtasks?: SubtaskInput[]
+  changelogged?: boolean
+  archived?: boolean
+}
+
 export const api = {
   gitVersion: () => invoke<string | null>('git_version'),
   installGit: () => invoke<string>('install_git'),
@@ -942,6 +1036,16 @@ export const api = {
   gitCommit: (message: string) => invoke<void>('git_commit', { message }),
   gitSync: (action: 'fetch' | 'pull' | 'push', prefer: Prefer | null = null) => invoke<void>('git_sync', { action, prefer }),
   gitPullPreview: () => invoke<PullPreview>('git_pull_preview'),
+  tasksLoad: () => invoke<TaskBoard>('tasks_load'),
+  tasksSync: (push: boolean) => invoke<TaskBoard>('tasks_sync', { push }),
+  taskCreate: (input: NewTask) => invoke<{ task: Task; board: TaskBoard }>('task_create', { input }),
+  taskUpdate: (id: string, patch: TaskPatch) => invoke<TaskBoard>('task_update', { id, patch }),
+  taskDelete: (id: string) => invoke<TaskBoard>('task_delete', { id }),
+  tasksDefer: (ids: string[], targetVersion: string | null) => invoke<TaskBoard>('tasks_defer', { ids, targetVersion }),
+  tasksArchive: (ids: string[], archived: boolean) => invoke<TaskBoard>('tasks_archive', { ids, archived }),
+  tasksSetColumns: (columns: TaskColumn[]) => invoke<TaskBoard>('tasks_set_columns', { columns }),
+  tasksForVersion: (version: string) => invoke<Task[]>('tasks_for_version', { version }),
+  taskAddToChangelog: (id: string) => invoke<TaskBoard>('task_add_to_changelog', { id }),
   listPacks: () => invoke<PackList>('list_packs'),
   discoverInstances: (root?: string) => invoke<InstanceInfo[]>('discover_instances', { root: root ?? null }),
   inspectInstance: (dir: string) => invoke<InstanceInfo>('inspect_instance', { dir }),

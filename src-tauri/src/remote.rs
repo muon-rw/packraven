@@ -18,8 +18,9 @@ pub struct RemoteAuth {
 }
 
 impl RemoteAuth {
-    pub fn load() -> Self {
-        Self { github_token: credentials::get(Credential::Github) }
+    pub fn load_for(dir: &Path) -> Self {
+        let needs_github = remote_url(dir).is_none_or(|url| remote_kind(&url) == RemoteKind::GithubHttps);
+        Self { github_token: needs_github.then(|| credentials::get(Credential::Github)).flatten() }
     }
 
     // The empty helper clears the list for github.com only, so a stale Git Credential Manager login
@@ -123,7 +124,7 @@ fn failure(dir: &Path, args: &[&str], stderr: &str, auth: &RemoteAuth) -> anyhow
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
-    let auth = RemoteAuth::load();
+    let auth = RemoteAuth::load_for(dir);
     let mut command = git::command();
     command.current_dir(dir).args(auth.config_args()).args(args).env("GIT_TERMINAL_PROMPT", "0");
     if let Some((name, value)) = auth.env() {
@@ -138,7 +139,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
 
 pub async fn run_logged(dir: &Path, args: &[&str], log: &Log) -> Result<()> {
     log.info(format!("git {}", args.join(" ")));
-    let auth = RemoteAuth::load();
+    let auth = RemoteAuth::load_for(dir);
     let mut command = Command::new(git::program());
     command.current_dir(dir).args(auth.config_args()).args(args).env("GIT_TERMINAL_PROMPT", "0").stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some((name, value)) = auth.env() {

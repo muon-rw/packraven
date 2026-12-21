@@ -2,7 +2,7 @@ import { getContext, setContext } from 'svelte'
 import { appSettingsView, packSettingsView, serverView } from './nav.svelte'
 import { StoredSplit } from './storedSplit.svelte'
 
-export const views = ['changes', 'test', 'mods', 'server', 'files', 'git', 'publish', 'releases', 'pack', 'settings', 'add'] as const
+export const views = ['changes', 'test', 'mods', 'server', 'files', 'git', 'tasks', 'publish', 'releases', 'pack', 'settings', 'add'] as const
 export type View = (typeof views)[number]
 
 export const titles: Record<View, string> = {
@@ -12,6 +12,7 @@ export const titles: Record<View, string> = {
   server: 'Server',
   files: 'Files',
   git: 'Git',
+  tasks: 'Tasks',
   publish: 'Publish',
   releases: 'Releases',
   pack: 'Pack settings',

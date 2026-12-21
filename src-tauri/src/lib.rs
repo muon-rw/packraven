@@ -55,6 +55,8 @@ mod settings;
 mod setup;
 mod sides;
 mod system_commands;
+mod task_commands;
+mod tasks;
 mod testrun;
 mod twins;
 mod update_checker;
@@ -431,6 +433,16 @@ pub fn run() {
             commands::update_checker_setup,
             commands::update_checker_problem,
             commands::add_to_update_checker,
+            task_commands::tasks_load,
+            task_commands::tasks_sync,
+            task_commands::task_create,
+            task_commands::task_update,
+            task_commands::task_delete,
+            task_commands::tasks_defer,
+            task_commands::tasks_archive,
+            task_commands::tasks_set_columns,
+            task_commands::tasks_for_version,
+            task_commands::task_add_to_changelog,
         ])
         .build(tauri::generate_context!())
         .expect("error while building packraven")

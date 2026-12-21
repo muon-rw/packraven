@@ -168,7 +168,8 @@
   --chip-ink: var(--ochre-ink);
 }
 
-.chip.pending {
+.chip.pending,
+.chip.warn {
   --chip-fill: var(--warn-fill);
   --chip-border: var(--warn-border);
   --chip-ink: var(--warn);
@@ -178,6 +179,28 @@
   --chip-fill: var(--fail-fill);
   --chip-border: var(--fail-border);
   --chip-ink: var(--fail-icon);
+}
+
+.chip.low {
+  --chip-fill: transparent;
+  --chip-border: var(--line-strong);
+  --chip-ink: var(--muted);
+  font-weight: 600;
+}
+
+.chip.tag {
+  --chip-fill: var(--control);
+  --chip-border: var(--line-strong);
+  --chip-ink: var(--text);
+  font-weight: 600;
+}
+
+.chip.mono {
+  font-family: var(--font-log);
+  font-size: 12px;
+  font-weight: 400;
+  border-radius: var(--radius-small);
+  padding: 1px 6px;
 }
 
 body {
@@ -502,6 +525,13 @@ button.busy.cancels:is(:hover, .pointed, :focus-visible:not(.pressed))::before {
   * {
     animation: none !important;
     transition: none !important;
+  }
+
+  button.busy::before,
+  .spinner {
+    border-right-color: currentColor;
+    background: currentColor;
+    opacity: 0.7;
   }
 }
 

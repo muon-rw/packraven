@@ -15,6 +15,7 @@
   import SettingsView from './views/Settings.svelte'
   import AddPack from './views/AddPack.svelte'
   import Git from './views/Git.svelte'
+  import Tasks from './views/Tasks.svelte'
   import { appSettingsView, nav, packSettingsView, revealAnchor, serverView } from './lib/nav.svelte'
   import { BACK_PRIORITY, hasOpenModal, runBack, useBack } from './lib/back.svelte'
   import Releases from './views/Releases.svelte'
@@ -204,7 +205,7 @@
     const unlisten = listen<{ kind: string }>('test-event', ({ payload }) => {
       if (payload.kind.endsWith('-started') || payload.kind.endsWith('-stopped')) refresh()
     })
-    const unlistenChanges = ['mod-list-changed', 'fs-change', 'git-change'].map((event) => listen(event, poll))
+    const unlistenChanges = ['mod-list-changed', 'fs-change', 'git-change', 'tasks-changed'].map((event) => listen(event, poll))
     window.addEventListener('focus', returned)
     document.addEventListener('visibilitychange', returned)
     resync()
@@ -381,9 +382,16 @@
           countText: `${overview?.changed.length} uncommitted ${overview?.changed.length === 1 ? 'file' : 'files'}`,
         },
         {
+          id: 'tasks',
+          title: 'Tasks',
+          key: '6',
+          count: overview?.openTasks,
+          countText: `${overview?.openTasks} open ${overview?.openTasks === 1 ? 'task' : 'tasks'}`,
+        },
+        {
           id: 'changes',
           title: 'Changes',
-          key: '6',
+          key: '7',
           status: !overview ? 'Instance not found' : modListStatus,
           tone: !overview ? 'bad' : modListStatus ? 'warn' : 'idle',
         },
@@ -395,20 +403,20 @@
         {
           id: 'publish',
           title: 'Publish',
-          key: '7',
+          key: '8',
           status: { running: 'Uploading', failed: 'Publish failed', done: 'Published', idle: hostingStatus }[publishPhase],
           tone: publishPhase === 'idle' && hostingStatus ? 'warn' : ({ running: 'busy', failed: 'bad', done: 'ok', idle: 'idle' } as const)[publishPhase],
         },
         {
           id: 'releases',
           title: 'Releases',
-          key: '8',
+          key: '9',
           status: releasesStatus,
           tone: releasesStatus ? 'warn' : undefined,
         },
       ],
     },
-    { items: [{ id: 'pack', title: 'Pack settings', key: '9' }] },
+    { items: [{ id: 'pack', title: 'Pack settings', key: '0' }] },
   ])
 
   $effect(() => {
@@ -529,7 +537,7 @@
     }
     if (event.shiftKey) {
       // Shift changes event.key for the digits, so we match the physical key.
-      const digit = /^Digit([1-9])$/.exec(event.code)?.[1]
+      const digit = /^Digit([0-9])$/.exec(event.code)?.[1]
       const beside = digit && packs?.active ? navItems.find((item) => item.key === digit) : undefined
       if (beside) {
         event.preventDefault()
@@ -993,8 +1001,11 @@
     {:else if pane === 'git'}
       {#if loadError}<div class="banner">{@render loadNotice(index)}</div>{/if}
       <Git pack={packs?.active ?? null} onchange={refresh} />
+    {:else if pane === 'tasks'}
+      {#if loadError}<div class="banner">{@render loadNotice(index)}</div>{/if}
+      <Tasks pack={packs?.active ?? null} {overview} onchange={refresh} onfiles={(path) => openFileBesideIfRoom(path, index)} onmods={() => showFrom('mods', index)} />
     {:else if pane === 'publish'}
-      <Publish {overview} onchange={refresh} onchanges={() => showFrom('changes', index)} onsettings={() => showFromWithAnchor('pack', index)} onreleases={() => showFrom('releases', index)} onrun={() => openBesideIfRoom('test', index)} onappsettings={() => showFromWithAnchor('settings', index)} onserver={() => showFrom('server', index)} />
+      <Publish {overview} onchange={refresh} onchanges={() => showFrom('changes', index)} ontasks={() => showFrom('tasks', index)} onsettings={() => showFromWithAnchor('pack', index)} onreleases={() => showFrom('releases', index)} onrun={() => openBesideIfRoom('test', index)} onappsettings={() => showFromWithAnchor('settings', index)} onserver={() => showFrom('server', index)} />
     {:else if pane === 'releases'}
       <Releases onsettings={() => showFromWithAnchor('pack', index)} onappsettings={() => showFromWithAnchor('settings', index)} onchange={refresh} onpublish={() => showFrom('publish', index)} />
     {:else if pane === 'pack' && packs?.active}

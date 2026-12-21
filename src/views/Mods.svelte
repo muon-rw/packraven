@@ -25,6 +25,7 @@
   import { BACK_PRIORITY, useBack } from '../lib/back.svelte'
   import { paneFocus } from '../lib/panes.svelte'
   import { presenceContext } from '../lib/presence.svelte'
+  import { nav } from '../lib/nav.svelte'
 
   let {
     pack,
@@ -81,6 +82,12 @@
   let actionError: string | null = $state(null)
   let kindFilter: Kind = $state('mods')
   let search = $state('')
+
+  $effect(() => {
+    if (!nav.modFilter) return
+    search = nav.modFilter
+    nav.modFilter = null
+  })
   let sort: { key: SortKey; reversed: boolean } = $state({ key: 'update', reversed: false })
   let expanded: string | null = $state(null)
   let detail: Detail = $state('versions')

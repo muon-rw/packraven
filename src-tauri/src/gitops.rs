@@ -912,6 +912,8 @@ pub async fn commit(dir: &Path, message: &str, identity: &Identity, log: &Log) -
 pub struct PullPreview {
     pub incoming: ModCounts,
     pub conflicts: Vec<ModConflict>,
+    pub diverged: bool,
+    pub dirty_files: usize,
 }
 
 // git status reports a file whose size changed as modified without comparing content, so a lockfile
@@ -921,13 +923,28 @@ fn has_lock_changes(dir: &Path) -> bool {
 }
 
 pub async fn pull_preview(dir: &Path) -> Result<PullPreview> {
+    if is_merging(dir) {
+        bail!("A merge is already in progress. Finish or abort it in Git first.");
+    }
     let fetch_dir = dir.to_path_buf();
     tauri::async_runtime::spawn_blocking(move || remote::run(&fetch_dir, &["fetch"])).await??;
-    let base = modsync::lock_at(dir, "HEAD")?;
+    let head_oid = git::run(dir, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+    let upstream_oid = git::run(dir, &["rev-parse", "--verify", "@{upstream}"])
+        .map_err(|_| anyhow!("This branch doesn't have an upstream branch to pull from."))?
+        .trim()
+        .to_string();
+    let merge_base = git::run(dir, &["merge-base", "HEAD", "@{upstream}"])
+        .map_err(|_| anyhow!("This branch and its upstream don't share commit history."))?
+        .trim()
+        .to_string();
+    let diverged = upstream_oid != merge_base && head_oid != merge_base;
+    let dirty_files = git::changed_files(dir).len();
+
+    let base = modsync::lock_at(dir, &merge_base)?;
     let theirs = modsync::lock_at(dir, "@{upstream}")?;
-    let mine = modsync::folder_lock(dir).await?;
+    let mine = if diverged { modsync::lock_at(dir, "HEAD")? } else { modsync::folder_lock(dir).await? };
     let conflicts = if modsync::mod_counts(&base, &mine).is_empty() { Vec::new() } else { modsync::merge_locks(&base, &mine, &theirs, None).err().unwrap_or_default() };
-    Ok(PullPreview { incoming: modsync::mod_counts(&base, &theirs), conflicts })
+    Ok(PullPreview { incoming: modsync::mod_counts(&base, &theirs), conflicts, diverged, dirty_files })
 }
 
 fn conflict_message(conflicts: &[ModConflict]) -> String {
@@ -936,20 +953,81 @@ fn conflict_message(conflicts: &[ModConflict]) -> String {
 }
 
 // git's own merge would treat mods.lock.json as text and stop on any nearby edit, so we merge it by
-// mod: we set your mod list aside, pull, then replay your mod changes onto the one you pulled.
-pub async fn pull(dir: &Path, prefer: Option<Prefer>, log: &Log) -> Result<String> {
+// mod: fast-forward pulls set your uncommitted mod list aside and replay it, while diverged pulls
+// merge @{upstream} through the same mod-aware merge flow as branch merges.
+pub async fn pull(dir: &Path, prefer: Option<Prefer>, stash: bool, identity: &Identity, log: &Log) -> Result<String> {
     let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    if is_merging(dir) {
+        bail!("A merge is already in progress. Finish or abort it in Git first.");
+    }
     modsync::update_mod_list(dir).await.context("packraven can't pull until the mod list records every mod")?;
     remote::run_logged(dir, &["fetch"], log).await?;
     // Reading the pulled mod list here means a format we can't read stops the pull, not the restore after it.
-    modsync::lock_at(dir, "@{upstream}")?;
+    let upstream_lock = modsync::lock_at(dir, "@{upstream}")?;
+
+    let head_oid = git::run(dir, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+    let upstream_oid = git::run(dir, &["rev-parse", "--verify", "@{upstream}"])
+        .map_err(|_| anyhow!("This branch doesn't have an upstream branch to pull from."))?
+        .trim()
+        .to_string();
+    let merge_base = git::run(dir, &["merge-base", "HEAD", "@{upstream}"])
+        .map_err(|_| anyhow!("This branch and its upstream don't share commit history."))?
+        .trim()
+        .to_string();
+    if upstream_oid == merge_base {
+        return Ok("Already up to date".into());
+    }
+    let diverged = head_oid != merge_base;
+
+    if diverged {
+        let base_lock = modsync::lock_at(dir, &merge_base)?;
+        let head_lock = modsync::lock_at(dir, "HEAD")?;
+        if !modsync::mod_counts(&base_lock, &head_lock).is_empty() && !modsync::mod_counts(&base_lock, &upstream_lock).is_empty() {
+            modsync::merge_locks(&base_lock, &head_lock, &upstream_lock, prefer)
+                .map_err(|conflicts| anyhow!(conflict_message(&conflicts)))?;
+        }
+        if !stash && !git::changed_files(dir).is_empty() {
+            bail!("You have uncommitted changes and this branch has diverged from the remote. Stash or commit your changes before pulling.");
+        }
+    }
+
+    let mut stashed = false;
+    if stash && !git::changed_files(dir).is_empty() {
+        let from = git::branch(dir).unwrap_or_else(|| "HEAD".into());
+        let msg = format!("WIP on {from} before pulling");
+        let out = git::run(dir, &["stash", "push", "-u", "-m", &msg])?;
+        stashed = !out.contains("No local changes to save");
+        if stashed {
+            log.info("Stashed your uncommitted changes before pulling");
+        }
+    }
+
+    if diverged {
+        let result = merge_ref_inner(dir, "@{upstream}", &merge_base, false, prefer, true, identity, log).await?;
+        return match result.outcome {
+            MergeOutcome::Conflicts => {
+                log.info(format!("Merge stopped with {} conflicted file(s)", result.conflicted_files.len()));
+                Ok(if stashed {
+                    "Stashed your changes, then pulled with merge conflicts".into()
+                } else {
+                    "Pulled with merge conflicts".into()
+                })
+            }
+            MergeOutcome::Merged | MergeOutcome::FastForward => Ok(if stashed {
+                "Stashed your changes and merged upstream".into()
+            } else {
+                "Pulled and merged upstream".into()
+            }),
+            MergeOutcome::UpToDate => Ok("Already up to date".into()),
+        };
+    }
 
     let lock_path = dir.join(LOCKFILE);
     let mine_text = has_lock_changes(dir).then(|| std::fs::read_to_string(&lock_path)).transpose()?;
     let merged = match &mine_text {
         Some(text) => {
             let mine = crate::pack::Lockfile::parse(text)?;
-            let merged = modsync::merge_locks(&modsync::lock_at(dir, "HEAD")?, &mine, &modsync::lock_at(dir, "@{upstream}")?, prefer)
+            let merged = modsync::merge_locks(&modsync::lock_at(dir, "HEAD")?, &mine, &upstream_lock, prefer)
                 .map_err(|conflicts| anyhow!(conflict_message(&conflicts)))?;
             git::run(dir, &["checkout", "HEAD", "--", LOCKFILE])?;
             Some(merged)
@@ -967,14 +1045,24 @@ pub async fn pull(dir: &Path, prefer: Option<Prefer>, log: &Log) -> Result<Strin
         if remote::is_explained(&error) {
             return Err(error);
         }
-        return Err(error.context("git stopped the pull because the branches have diverged or you have conflicting local changes. Commit or discard your changes, then pull again."));
+        let text = format!("{error:#}");
+        if text.contains("would be overwritten by merge") || text.contains("would be overwritten by checkout") {
+            return Err(anyhow!("You have uncommitted changes that would be overwritten by pulling. Stash them, or commit or discard them first."));
+        }
+        return Err(error.context("git stopped the pull because you have conflicting local changes. Stash, commit, or discard your changes, then pull again."));
     }
     if let Some(mut merged) = merged {
         modsync::write_lock(dir, &mut merged)?;
         log.info("Replayed your mod changes onto the pulled mod list");
     }
     modsync::restore(dir, log).await?;
-    Ok(if mine_text.is_some() { "Pulled and kept your mod changes".into() } else { "Pulled".into() })
+    Ok(if stashed {
+        "Stashed your changes and pulled".into()
+    } else if mine_text.is_some() {
+        "Pulled and kept your mod changes".into()
+    } else {
+        "Pulled".into()
+    })
 }
 
 pub async fn push(dir: &Path, log: &Log) -> Result<String> {
@@ -1313,14 +1401,35 @@ pub async fn merge_branch(dir: &Path, source: &str, prefer: Option<Prefer>, iden
     }
 
     let merge_base = git::run(dir, &["merge-base", "HEAD", &preview.source])?.trim().to_string();
+    merge_ref_inner(dir, &preview.source, &merge_base, preview.fast_forward, prefer, false, identity, log).await
+}
+
+async fn merge_ref_inner(
+    dir: &Path,
+    source: &str,
+    merge_base: &str,
+    fast_forward: bool,
+    prefer: Option<Prefer>,
+    is_pull: bool,
+    identity: &Identity,
+    log: &Log,
+) -> Result<MergeResult> {
     let old_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
 
-    let merged_lock = if let (Ok(base), Ok(mine), Ok(theirs)) = (modsync::lock_at(dir, &merge_base), modsync::lock_at(dir, "HEAD"), modsync::lock_at(dir, &preview.source))
+    let merged_lock = if let (Ok(base), Ok(mine), Ok(theirs)) = (modsync::lock_at(dir, merge_base), modsync::lock_at(dir, "HEAD"), modsync::lock_at(dir, source))
         && !modsync::mod_counts(&base, &mine).is_empty()
         && !modsync::mod_counts(&base, &theirs).is_empty()
     {
-        let merged = modsync::merge_locks(&base, &mine, &theirs, prefer)
-            .map_err(|conflicts| anyhow!("Both branches changed {}. Choose whose versions to keep, then merge again.", conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let merged = modsync::merge_locks(&base, &mine, &theirs, prefer).map_err(|conflicts| {
+            if is_pull {
+                anyhow!(conflict_message(&conflicts))
+            } else {
+                anyhow!(
+                    "Both branches changed {}. Choose whose versions to keep, then merge again.",
+                    conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            }
+        })?;
         Some(merged)
     } else {
         None
@@ -1328,7 +1437,7 @@ pub async fn merge_branch(dir: &Path, source: &str, prefer: Option<Prefer>, iden
 
     let hooks = no_hooks_config(dir)?;
     let mut args = identity.config_args();
-    args.extend(["-c".into(), hooks, "merge".into(), "--no-edit".into(), preview.source.clone()]);
+    args.extend(["-c".into(), hooks, "merge".into(), "--no-edit".into(), source.to_string()]);
     git::run_accepting(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[0, 1])?;
 
     let mut unmerged = unmerged_files(dir)?;
@@ -1355,9 +1464,9 @@ pub async fn merge_branch(dir: &Path, source: &str, prefer: Option<Prefer>, iden
     let new_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
     let restored_mods = (old_lock != new_lock || wrote_merged_lock) && dir.join(LOCKFILE).exists();
     if restored_mods {
-        modsync::restore(dir, log).await.with_context(|| format!("Merged {}, but couldn't restore its mods", preview.source))?;
+        modsync::restore(dir, log).await.with_context(|| format!("Merged {source}, but couldn't restore its mods"))?;
     }
-    let outcome = if preview.fast_forward { MergeOutcome::FastForward } else { MergeOutcome::Merged };
+    let outcome = if fast_forward { MergeOutcome::FastForward } else { MergeOutcome::Merged };
     Ok(MergeResult { outcome, conflicted_files: Vec::new(), restored_mods })
 }
 
@@ -1486,13 +1595,17 @@ mod tests {
         (theirs, mine, runtime)
     }
 
+    fn test_identity() -> Identity {
+        Identity { name: "Test".into(), email: "test@example.com".into() }
+    }
+
     #[test]
     fn pull_keeps_your_uncommitted_mods() {
         let (_theirs, mine, runtime) = diverged_clones("keeps");
         put_mod(&mine, "mine");
         runtime.block_on(modsync::update_mod_list(&mine)).unwrap();
 
-        let message = runtime.block_on(pull(&mine, None, &Log::console("pull"))).unwrap();
+        let message = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap();
         assert_eq!(message, "Pulled and kept your mod changes");
         assert_eq!(mod_names(&mine), ["base.jar", "mine.jar", "shared-2.jar", "theirs.jar"]);
         let lock = crate::pack::Lockfile::parse(&std::fs::read_to_string(mine.join(LOCKFILE)).unwrap()).unwrap();
@@ -1505,7 +1618,7 @@ mod tests {
     #[test]
     fn pull_without_local_mod_changes_restores_theirs() {
         let (_theirs, mine, runtime) = diverged_clones("plain");
-        let message = runtime.block_on(pull(&mine, None, &Log::console("pull"))).unwrap();
+        let message = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap();
         assert_eq!(message, "Pulled");
         assert_eq!(mod_names(&mine), ["base.jar", "shared-2.jar", "theirs.jar"]);
         assert!(git::changed_files(&mine).is_empty());
@@ -1518,12 +1631,12 @@ mod tests {
         runtime.block_on(modsync::update_mod_list(&mine)).unwrap();
         let before = std::fs::read_to_string(mine.join(LOCKFILE)).unwrap();
 
-        let error = runtime.block_on(pull(&mine, None, &Log::console("pull"))).unwrap_err();
+        let error = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap_err();
         assert!(format!("{error:#}").contains("You and the remote both changed shared-1.jar"), "{error:#}");
         assert_eq!(std::fs::read_to_string(mine.join(LOCKFILE)).unwrap(), before);
         assert_eq!(git::ahead_behind(&mine), Some((0, 1)));
 
-        runtime.block_on(pull(&mine, Some(Prefer::Theirs), &Log::console("pull"))).unwrap();
+        runtime.block_on(pull(&mine, Some(Prefer::Theirs), false, &test_identity(), &Log::console("pull"))).unwrap();
         assert_eq!(mod_names(&mine), ["base.jar", "shared-2.jar", "theirs.jar"]);
     }
 
@@ -1534,10 +1647,78 @@ mod tests {
         git(&theirs, &["commit", "-qam", "Newer format"]);
         git(&theirs, &["push", "-q"]);
 
-        let error = runtime.block_on(pull(&mine, None, &Log::console("pull"))).unwrap_err();
+        let error = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap_err();
         assert!(format!("{error:#}").contains("A newer version of packraven"), "{error:#}");
         assert_eq!(git::ahead_behind(&mine), Some((0, 2)));
         assert_eq!(mod_names(&mine), ["base.jar", "shared-1.jar"]);
+    }
+
+    #[test]
+    fn pull_merges_diverged_commits_cleanly() {
+        let (_theirs, mine, runtime) = diverged_clones("diverged-clean");
+        put_mod(&mine, "mine");
+        runtime.block_on(modsync::update_mod_list(&mine)).unwrap();
+        std::fs::write(mine.join("notes.txt"), "local change\n").unwrap();
+        git(&mine, &["add", "-A"]);
+        git(&mine, &["commit", "-m", "Local mod and notes"]);
+
+        let preview = runtime.block_on(pull_preview(&mine)).unwrap();
+        assert!(preview.diverged);
+        assert_eq!(preview.dirty_files, 0);
+        assert!(preview.conflicts.is_empty());
+
+        let message = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap();
+        assert_eq!(message, "Pulled and merged upstream");
+        assert!(!is_merging(&mine));
+        assert_eq!(mod_names(&mine), ["base.jar", "mine.jar", "shared-2.jar", "theirs.jar"]);
+        assert_eq!(std::fs::read_to_string(mine.join("notes.txt")).unwrap(), "local change\n");
+        assert_eq!(git::ahead_behind(&mine), Some((2, 0)));
+    }
+
+    #[test]
+    fn pull_enters_conflict_resolution_on_diverged_file_conflict() {
+        let (theirs, mine, runtime) = diverged_clones("diverged-conflict");
+        std::fs::write(theirs.join("config.toml"), "mode = \"remote\"\n").unwrap();
+        git(&theirs, &["add", "config.toml"]);
+        git(&theirs, &["commit", "-m", "Remote config"]);
+        git(&theirs, &["push", "-q"]);
+
+        std::fs::write(mine.join("config.toml"), "mode = \"local\"\n").unwrap();
+        git(&mine, &["add", "config.toml"]);
+        git(&mine, &["commit", "-m", "Local config"]);
+
+        let message = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap();
+        assert_eq!(message, "Pulled with merge conflicts");
+        assert!(is_merging(&mine));
+        assert_eq!(unmerged_files(&mine).unwrap(), ["config.toml"]);
+
+        runtime.block_on(resolve_conflict(&mine, "config.toml", ConflictChoice::Theirs, &Log::console("resolve"))).unwrap();
+        assert!(unmerged_files(&mine).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(mine.join("config.toml")).unwrap(), "mode = \"remote\"\n");
+        runtime.block_on(commit(&mine, "Merge remote", &test_identity(), &Log::console("commit"))).unwrap();
+        assert!(!is_merging(&mine));
+    }
+
+    #[test]
+    fn pull_stashes_dirty_changes_before_merging_diverged_branch() {
+        let (_theirs, mine, runtime) = diverged_clones("diverged-stash");
+        std::fs::write(mine.join("committed.txt"), "local\n").unwrap();
+        git(&mine, &["add", "committed.txt"]);
+        git(&mine, &["commit", "-m", "Local commit"]);
+        std::fs::write(mine.join("wip.txt"), "uncommitted\n").unwrap();
+
+        let preview = runtime.block_on(pull_preview(&mine)).unwrap();
+        assert!(preview.diverged);
+        assert_eq!(preview.dirty_files, 1);
+
+        let err = runtime.block_on(pull(&mine, None, false, &test_identity(), &Log::console("pull"))).unwrap_err();
+        assert!(format!("{err:#}").contains("Stash or commit"), "{err:#}");
+
+        let message = runtime.block_on(pull(&mine, None, true, &test_identity(), &Log::console("pull"))).unwrap();
+        assert_eq!(message, "Stashed your changes and merged upstream");
+        assert!(!is_merging(&mine));
+        assert_eq!(stashes(&mine).len(), 1);
+        assert!(!mine.join("wip.txt").exists());
     }
 
     fn option_patterns(paths: &[&str], dirs: &[bool]) -> Vec<(String, Vec<String>)> {

@@ -279,3 +279,38 @@ test('rail branch picker explains when a pack has no commits yet', async ({ page
   await panel.getByRole('button', { name: 'Open Git' }).click()
   await expect(page.getByRole('heading', { level: 2, name: 'Git', exact: true })).toBeVisible()
 })
+
+test('diverged pull prompts to stash uncommitted changes and resolves merge conflicts inline', async ({ page }) => {
+  await openApp(page, 'git', 'dirty')
+
+  const pullBtn = page.getByRole('button', { name: 'Pull', exact: true })
+  await pullBtn.click()
+
+  const stashAndPull = page.getByRole('button', { name: 'Stash & pull', exact: true })
+  await expect(stashAndPull).toBeFocused()
+  await expect(stashAndPull).toHaveAttribute('aria-describedby', 'pull-stash-note')
+
+  // Escape dismisses the stash prompt and restores focus to Pull.
+  await page.keyboard.press('Escape')
+  await expect(stashAndPull).toHaveCount(0)
+  await expect(pullBtn).toBeFocused()
+
+  // Confirm Stash & pull -> advances to mod conflict chooser with focus on the first action.
+  await pullBtn.click()
+  await stashAndPull.click()
+  const keepYours = page.getByRole('button', { name: 'Stash & pull, keeping yours', exact: true })
+  const keepTheirs = page.getByRole('button', { name: 'Stash & pull, keeping theirs', exact: true })
+  await expect(keepYours).toBeFocused()
+  await keepTheirs.click()
+
+  // Stashed changes are saved, Pull is disabled while merging, and text conflicts appear inline.
+  await expect(page.getByRole('heading', { name: /^Stashes 1/ })).toBeVisible()
+  await expect(pullBtn).toBeDisabled()
+  const conflicts = page.getByRole('list', { name: 'Conflicted files' })
+  await expect(conflicts).toContainText('config/fml.toml')
+  await conflicts.getByRole('button', { name: 'Keep theirs for config/fml.toml' }).click()
+  await expect(page.getByText('All merge conflicts are resolved.')).toBeVisible()
+  await page.getByRole('button', { name: 'Complete merge' }).click()
+  await expect(page.getByRole('button', { name: 'Abort merge' })).toHaveCount(0)
+  await expect(pullBtn).toBeEnabled()
+})

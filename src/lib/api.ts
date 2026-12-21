@@ -340,6 +340,8 @@ export interface ModConflict {
 export interface PullPreview {
   incoming: ModCounts
   conflicts: ModConflict[]
+  diverged: boolean
+  dirtyFiles: number
 }
 
 export type Prefer = 'mine' | 'theirs'
@@ -1117,7 +1119,7 @@ export const api = {
   gitUntrack: (paths: string[]) => invoke<void>('git_untrack', { paths }),
   gitDiscard: (tracked: string[], untracked: string[]) => invoke<void>('git_discard', { tracked, untracked }),
   gitCommit: (message: string) => invoke<void>('git_commit', { message }),
-  gitSync: (action: 'fetch' | 'pull' | 'push', prefer: Prefer | null = null) => invoke<void>('git_sync', { action, prefer }),
+  gitSync: (action: 'fetch' | 'pull' | 'push', prefer: Prefer | null = null, stash = false) => invoke<void>('git_sync', { action, prefer, stash }),
   gitBranches: () => invoke<BranchList>('git_branches'),
   gitSwitchBranch: (branch: string, remote = false, stash = false) => invoke<SwitchBranchResult>('git_switch_branch', { branch, remote, stash }),
   gitCreateBranch: (name: string) => invoke<string>('git_create_branch', { name }),

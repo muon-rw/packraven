@@ -1695,10 +1695,16 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     updatedFrom = null
   },
   github_identity: () => ({ name: 'Muon', email: '1234567+muon-rw@users.noreply.github.com' }),
-  git_pull_preview: () => ({
-    incoming: { added: 1, updated: 3, removed: 0 },
-    conflicts: [{ name: 'sodium-neoforge-0.6.13.jar', mine: 'sodium-neoforge-0.6.14.jar', theirs: 'sodium-neoforge-0.6.15.jar' }],
-  }),
+  git_pull_preview: () => {
+    if (merging) throw 'A merge is already in progress. Finish or abort it in Git first.'
+    const dirtyFiles = staged.length + unstaged.length
+    return {
+      incoming: { added: 1, updated: 3, removed: 0 },
+      conflicts: [{ name: 'sodium-neoforge-0.6.13.jar', mine: 'sodium-neoforge-0.6.14.jar', theirs: 'sodium-neoforge-0.6.15.jar' }],
+      diverged: scenario === 'dirty' || currentBranch === 'master',
+      dirtyFiles,
+    }
+  },
   tasks_load: () => mockTaskBoard(),
   tasks_sync: () => {
     mockTaskSyncedAt = Date.now()
@@ -2051,8 +2057,27 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   git_sync: (a) => {
     const action = String(a.action ?? 'fetch')
+    const stash = Boolean(a.stash)
+    const prefer = a.prefer as string | null
     mockJob('git', [`git ${action}`], action === 'push' ? 'Pushed' : action === 'pull' ? 'Pulled' : 'Fetched', () => {
-      if (action === 'push') branchUpstreams[currentBranch] = `origin/${currentBranch}`
+      if (action === 'push') {
+        branchUpstreams[currentBranch] = `origin/${currentBranch}`
+      } else if (action === 'pull') {
+        if (stash && staged.length + unstaged.length > 0) {
+          mockStashes.unshift({
+            message: `WIP on ${currentBranch} before pulling`,
+            when: 'just now',
+            staged: staged.splice(0),
+            unstaged: unstaged.splice(0),
+            changed: fx.changed.splice(0),
+          })
+        }
+        if (prefer === 'theirs') {
+          merging = true
+          mergeMessage = `Merge branch '${currentBranch}' of origin into ${currentBranch}`
+          conflictedFiles = [{ path: 'config/fml.toml', origPath: null, status: 'U' }]
+        }
+      }
     })
   },
   git_diff: (a) => diffFor(String(a.path), Boolean(a.staged)),

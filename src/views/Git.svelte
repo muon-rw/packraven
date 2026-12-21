@@ -63,12 +63,18 @@
       cancelStash(true)
       return true
     }
+    if (pullStashPrompt) {
+      cancelPullStash(true)
+      return true
+    }
     if (mergeConflicts) {
       mergeConflicts = null
       return true
     }
     if (conflicts) {
       conflicts = null
+      pullWithStash = false
+      tick().then(() => pullButtonEl?.focus())
       return true
     }
     return false
@@ -104,6 +110,11 @@
   let notice = $state<string | null>(null)
   let menu = $state<{ x: number; y: number; items: MenuItem[]; scroller: EventTarget | null } | null>(null)
   let conflicts = $state<ModConflict[] | null>(null)
+  let pullStashPrompt = $state<{ dirtyFiles: number; conflicts: ModConflict[] } | null>(null)
+  let pullWithStash = $state(false)
+  let pullButtonEl = $state<HTMLButtonElement>()
+  let pullStashEl = $state<HTMLButtonElement>()
+  let pullConflictEl = $state<HTMLButtonElement>()
   let mergeConflicts = $state<{ source: string; conflicts: ModConflict[] } | null>(null)
   let checkingPull = $state(false)
   let workingOp = $state<string | null>(null)
@@ -234,10 +245,23 @@
   })
 
   onJobEnd('git', (phase) => {
+    if (lastAction === 'pull') {
+      gitDiffCache.clear()
+      refreshOpenTabs()
+    }
     gitCache.revision++
     load()
     onchange()
     if (phase === 'done' && lastAction === 'commit') message = ''
+  })
+
+  // Dismiss a stale pull-stash prompt if the working tree is cleaned or a merge starts externally.
+  $effect(() => {
+    if (!pullStashPrompt || busy) return
+    const dirtyCount = (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)
+    if (status?.merging || dirtyCount === 0) {
+      pullStashPrompt = null
+    }
   })
 
   // We clear the old diff on a new selection, so the header never sits over another file's changes.
@@ -671,16 +695,31 @@
     await run(() => api.gitSync(action))
   }
 
+  function cancelPullStash(refocus: boolean) {
+    pullStashPrompt = null
+    pullWithStash = false
+    if (refocus) tick().then(() => pullButtonEl?.focus())
+  }
+
   // We fetch and merge the mod lists first, so you choose between conflicting mods before git changes anything.
   async function pull() {
+    if (status?.merging) return
     lastAction = 'pull'
     conflicts = null
+    pullStashPrompt = null
+    pullWithStash = false
     checkingPull = true
     try {
       error = null
       const preview = await api.gitPullPreview()
+      if (preview.diverged && preview.dirtyFiles > 0) {
+        pullStashPrompt = { dirtyFiles: preview.dirtyFiles, conflicts: preview.conflicts }
+        tick().then(() => pullStashEl?.focus())
+        return
+      }
       if (preview.conflicts.length) {
         conflicts = preview.conflicts
+        tick().then(() => pullConflictEl?.focus())
         return
       }
     } catch (e) {
@@ -692,9 +731,26 @@
     await run(() => api.gitSync('pull'))
   }
 
+  async function confirmStashAndPull() {
+    const active = pullStashPrompt
+    if (!active || busy) return
+    pullStashPrompt = null
+    if (active.conflicts.length) {
+      pullWithStash = true
+      conflicts = active.conflicts
+      tick().then(() => pullConflictEl?.focus())
+      return
+    }
+    lastAction = 'pull'
+    await run(() => api.gitSync('pull', null, true))
+  }
+
   async function pullPreferring(prefer: Prefer) {
+    const stash = pullWithStash
     conflicts = null
-    await run(() => api.gitSync('pull', prefer))
+    pullWithStash = false
+    lastAction = 'pull'
+    await run(() => api.gitSync('pull', prefer, stash))
   }
 
   async function startMerge(source: string) {
@@ -1033,12 +1089,22 @@
     </div>
     <div class="sync">
       <button disabled={busy || !status?.hasRemote} onclick={() => sync('fetch')} class:busy={busy && lastAction === 'fetch'}>Fetch</button>
-      <button disabled={busy || !status?.upstream} onclick={pull} class:busy={busy && lastAction === 'pull'} class:primary={!!status?.behind}>Pull</button>
       <button
-        disabled={busy || !status?.hasRemote || !status?.hasCommits}
+        bind:this={pullButtonEl}
+        disabled={busy || !status?.upstream || !!status?.merging}
+        title={status?.merging ? 'Finish or abort the current merge before pulling' : undefined}
+        onclick={pull}
+        class:busy={busy && lastAction === 'pull'}
+        class:primary={!!status?.behind && !status?.merging}
+      >
+        Pull
+      </button>
+      <button
+        disabled={busy || !status?.hasRemote || !status?.hasCommits || !!status?.merging}
+        title={status?.merging ? 'Finish or abort the current merge before pushing' : undefined}
         onclick={() => sync('push')}
         class:busy={busy && lastAction === 'push'}
-        class:primary={publishBranch || (!!status?.ahead && !status?.behind)}
+        class:primary={!status?.merging && (publishBranch || (!!status?.ahead && !status?.behind))}
       >
         {publishBranch ? 'Publish branch' : 'Push'}
       </button>
@@ -1073,12 +1139,36 @@
     </Notice>
   {/if}
 
+  {#if pullStashPrompt}
+    {@const activeStash = pullStashPrompt}
+    <Notice tone="warn" live={false}>
+      <div class="conflicts">
+        <p id="pull-stash-note">
+          Both <span class="file">{status?.branch ?? 'this branch'}</span> and <span class="file">{status?.upstream ?? 'the remote'}</span> have new commits,
+          and you have {activeStash.dirtyFiles} uncommitted {activeStash.dirtyFiles === 1 ? 'file' : 'files'}. Stash them to pull and merge, or commit them first.
+        </p>
+        <div class="conflict-actions">
+          <button
+            bind:this={pullStashEl}
+            type="button"
+            aria-describedby="pull-stash-note"
+            disabled={busy}
+            onclick={confirmStashAndPull}
+          >
+            Stash &amp; pull
+          </button>
+          <button type="button" class="quiet" disabled={busy} onclick={() => cancelPullStash(true)}>Cancel</button>
+        </div>
+      </div>
+    </Notice>
+  {/if}
+
   {#if conflicts}
     <Notice tone="warn" live={false}>
       <div class="conflicts">
-        <p>
+        <p id="pull-conflict-note">
           You and the remote both changed {conflicts.length === 1 ? 'this mod' : `these ${conflicts.length} mods`}. Choose whose versions to keep; packraven
-          keeps every other change from both sides.
+          keeps every other change from both sides.{pullWithStash ? ' Your uncommitted changes will be stashed first.' : ''}
         </p>
         <ul class="conflict-list">
           {#each conflicts as conflict (conflict.name)}
@@ -1092,9 +1182,19 @@
           {/each}
         </ul>
         <div class="conflict-actions">
-          <button disabled={busy} onclick={() => pullPreferring('mine')}>Pull, keeping yours</button>
-          <button disabled={busy} onclick={() => pullPreferring('theirs')}>Pull, keeping theirs</button>
-          <button class="quiet" onclick={() => (conflicts = null)}>Cancel</button>
+          <button
+            bind:this={pullConflictEl}
+            type="button"
+            aria-describedby="pull-conflict-note"
+            disabled={busy}
+            onclick={() => pullPreferring('mine')}
+          >
+            {pullWithStash ? 'Stash & pull, keeping yours' : 'Pull, keeping yours'}
+          </button>
+          <button type="button" aria-describedby="pull-conflict-note" disabled={busy} onclick={() => pullPreferring('theirs')}>
+            {pullWithStash ? 'Stash & pull, keeping theirs' : 'Pull, keeping theirs'}
+          </button>
+          <button type="button" class="quiet" onclick={() => { conflicts = null; pullWithStash = false; tick().then(() => pullButtonEl?.focus()) }}>Cancel</button>
         </div>
       </div>
     </Notice>
@@ -1134,7 +1234,18 @@
         <Notice tone="ok"><p>{untrackedNotice(untracked)} <button class="link" onclick={undoUntrack}>Undo</button></p></Notice>
       </div>
     {/if}
-    {#if gitJob.phase === 'failed'}<Notice tone="error"><p><LinkedText text={gitJob.message ?? ''} /></p></Notice>{/if}
+    {#if gitJob.phase === 'failed'}
+      <Notice tone="error" live={lastAction !== 'pull' || !(gitJob.message ?? '').includes('uncommitted changes that would be overwritten by pulling')}>
+        <div class="conflicts">
+          <p><LinkedText text={gitJob.message ?? ''} /></p>
+          {#if lastAction === 'pull' && (gitJob.message ?? '').includes('uncommitted changes that would be overwritten by pulling')}
+            <div class="conflict-actions">
+              <button type="button" disabled={busy} onclick={() => run(() => api.gitSync('pull', null, true))}>Stash &amp; pull</button>
+            </div>
+          {/if}
+        </div>
+      </Notice>
+    {/if}
     {#if status?.conflicted.length || status?.merging}
       <Notice tone="warn" live={false}>
         <div class="merge-panel">

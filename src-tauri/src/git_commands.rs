@@ -118,13 +118,25 @@ pub async fn git_pull_preview(state: State<'_, AppState>) -> CmdResult<PullPrevi
 }
 
 #[tauri::command]
-pub fn git_sync(app: AppHandle, state: State<'_, AppState>, action: String, prefer: Option<Prefer>) -> CmdResult<()> {
-    let dir = state.settings().instance_dir;
+pub fn git_sync(app: AppHandle, state: State<'_, AppState>, action: String, prefer: Option<Prefer>, stash: Option<bool>) -> CmdResult<()> {
+    let settings = state.settings();
+    let (dir, identity) = (settings.instance_dir.clone(), settings.identity());
+    let app_for_refresh = app.clone();
     state.jobs.start(&app, "git", move |log| async move {
         match action.as_str() {
             // Pull restores mods, whose future the compiler can't prove Send, so we drive it on a
             // blocking thread as revert_mods does.
-            "pull" => tauri::async_runtime::spawn_blocking(move || tauri::async_runtime::block_on(gitops::pull(&dir, prefer, &log))).await?,
+            "pull" => {
+                let pull_dir = dir.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    tauri::async_runtime::block_on(gitops::pull(&pull_dir, prefer, stash.unwrap_or(false), &identity, &log))
+                })
+                .await?;
+                if result.is_ok() {
+                    crate::mod_list::refresh_now(&app_for_refresh, &dir, crate::modsync::Lookup::Cached).await;
+                }
+                result
+            }
             "push" => gitops::push(&dir, &log).await,
             _ => gitops::fetch(&dir, &log).await,
         }

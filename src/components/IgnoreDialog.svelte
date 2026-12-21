@@ -65,7 +65,7 @@
       if (tracked.length && untrackMode) reportUntracked(feedback, tracked)
       else if (tracked.length && !untrackMatches) {
         const names = tracked.length === 1 ? tracked[0] : `${tracked.length} matching files`
-        feedback.onnotice(`Git still tracks ${names}, so .gitignore won't apply until you stop tracking ${tracked.length === 1 ? 'it' : 'them'}.`)
+        feedback.onnotice(`Git is still tracking ${names}, so .gitignore won't apply until you stop tracking ${tracked.length === 1 ? 'it' : 'them'}.`)
       }
     } catch (e) {
       error = errorText(e)

@@ -1,4 +1,4 @@
-import type { GitCommit, GitDiff, GitStatus } from './api'
+import type { CommitDetail, GitCommit, GitDiff, GitStatus, StashEntry } from './api'
 
 // We keep the last confirmed Git state for the active pack, so switching back to Git shows the
 // file list, recent commits, and previously opened diffs right away while refreshing.
@@ -6,6 +6,8 @@ export const gitCache = $state({
   pack: null as string | null,
   status: null as GitStatus | null,
   commits: [] as GitCommit[],
+  stashes: [] as StashEntry[],
+  revision: 0,
 })
 
 const MAX_DIFF_ENTRIES = 120
@@ -42,5 +44,30 @@ export const gitDiffCache = {
   clear() {
     diffEntries.clear()
     diffChars = 0
+  },
+}
+
+const MAX_COMMIT_ENTRIES = 30
+const commitEntries = new Map<string, CommitDetail>()
+
+export const gitCommitCache = {
+  get(hash: string): CommitDetail | undefined {
+    const found = commitEntries.get(hash)
+    if (!found) return undefined
+    commitEntries.delete(hash)
+    commitEntries.set(hash, found)
+    return found
+  },
+  set(hash: string, detail: CommitDetail) {
+    commitEntries.delete(hash)
+    commitEntries.set(hash, detail)
+    while (commitEntries.size > MAX_COMMIT_ENTRIES) {
+      const oldest = commitEntries.keys().next().value
+      if (oldest === undefined) break
+      commitEntries.delete(oldest)
+    }
+  },
+  clear() {
+    commitEntries.clear()
   },
 }

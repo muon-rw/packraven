@@ -1,4 +1,16 @@
-export const nav = $state({ view: null as 'changes' | 'test' | 'mods' | 'git' | 'files' | 'tasks' | 'releases' | 'settings' | 'pack' | null, diffPath: null as string | null, filePath: null as string | null, fileLine: null as number | null, textSearch: null as 'find' | 'replace' | null, editVersion: false, anchor: null as string | null, tasksTarget: null as string | null, modFilter: null as string | null })
+export const nav = $state({
+  view: null as 'changes' | 'test' | 'mods' | 'git' | 'files' | 'tasks' | 'releases' | 'settings' | 'pack' | null,
+  diffPath: null as string | null,
+  filePath: null as string | null,
+  fileLine: null as number | null,
+  textSearch: null as 'find' | 'replace' | null,
+  editVersion: false,
+  openBranches: false,
+  mergeBranch: null as string | null,
+  anchor: null as string | null,
+  tasksTarget: null as string | null,
+  modFilter: null as string | null,
+})
 
 // A view loads its data after it mounts, so we look for the section a link points at for a moment.
 export function revealAnchor(id: string, frames = 120) {

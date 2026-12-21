@@ -99,7 +99,11 @@ pub fn last_release_tag(dir: &Path) -> Option<String> {
 }
 
 pub fn branch(dir: &Path) -> Option<String> {
-    run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().map(|s| s.trim().to_string())
+    run(dir, &["symbolic-ref", "--short", "HEAD"])
+        .or_else(|_| run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn changed_files(dir: &Path) -> Vec<String> {

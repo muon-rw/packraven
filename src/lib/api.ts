@@ -580,6 +580,8 @@ export interface GitStatus {
   behind: number
   hasCommits: boolean
   hasRemote: boolean
+  merging: boolean
+  mergeMessage: string | null
   staged: FileChange[]
   unstaged: FileChange[]
   conflicted: FileChange[]
@@ -599,6 +601,86 @@ export interface GitDiff {
   binary: boolean
   truncated: boolean
 }
+
+export interface CommitFile {
+  path: string
+  origPath: string | null
+  status: string
+  patch: string
+  binary: boolean
+  truncated: boolean
+  omitted: boolean
+}
+
+export interface CommitDetail {
+  hash: string
+  short: string
+  author: string
+  when: string
+  subject: string
+  body: string
+  files: CommitFile[]
+  truncated: boolean
+}
+
+export interface RemoteBranch {
+  remote: string
+  name: string
+  full: string
+}
+
+export interface BranchList {
+  hasGit: boolean
+  hasCommits: boolean
+  detached: boolean
+  current: string | null
+  local: string[]
+  upstreams: Record<string, string>
+  remote: RemoteBranch[]
+}
+
+export interface SwitchBranchResult {
+  branch: string
+  restoredMods: boolean
+  stashed: boolean
+}
+
+export interface DeleteBranchResult {
+  deleted: boolean
+  unmerged: boolean
+  remoteDeleted: boolean
+  remoteWarning: string | null
+}
+
+export interface StashEntry {
+  ref: string
+  message: string
+  when: string
+}
+
+export interface StashApplyResult {
+  conflicts: string[]
+  restoredMods: boolean
+}
+
+export interface MergePreview {
+  source: string
+  target: string
+  alreadyUpToDate: boolean
+  fastForward: boolean
+  incoming: ModCounts | null
+  conflicts: ModConflict[]
+}
+
+export type MergeOutcome = 'upToDate' | 'fastForward' | 'merged' | 'conflicts'
+
+export interface MergeResult {
+  outcome: MergeOutcome
+  conflictedFiles: string[]
+  restoredMods: boolean
+}
+
+export type ConflictChoice = 'ours' | 'theirs'
 
 export type LineAction = 'stage' | 'unstage' | 'discard'
 
@@ -1019,9 +1101,10 @@ export const api = {
   renamePath: (from: string, to: string) => invoke<void>('rename_path', { from, to }),
   renamePaths: (renames: [string, string][]) => invoke<[string, string][]>('rename_paths', { renames }),
   movePaths: (paths: string[], dir: string) => invoke<[string, string][]>('move_paths', { paths, dir }),
-  gitOverview: () => invoke<{ status: GitStatus; commits: GitCommit[] }>('git_overview'),
+  gitOverview: () => invoke<{ status: GitStatus; commits: GitCommit[]; stashes: StashEntry[] }>('git_overview'),
   gitStatus: () => invoke<GitStatus>('git_status'),
   gitDiff: (path: string, staged: boolean, untracked: boolean) => invoke<GitDiff>('git_diff', { path, staged, untracked }),
+  gitCommitDetail: (hash: string) => invoke<CommitDetail>('git_commit_detail', { hash }),
   gitBlob: (path: string, version: 'head' | 'index') => invoke<ArrayBuffer>('git_blob', { path, version }),
   gitApplyLines: (path: string, diff: string, selected: number[], action: LineAction) => invoke<void>('git_apply_lines', { path, diff, selected, action }),
   gitStage: (paths: string[]) => invoke<void>('git_stage', { paths }),
@@ -1035,6 +1118,18 @@ export const api = {
   gitDiscard: (tracked: string[], untracked: string[]) => invoke<void>('git_discard', { tracked, untracked }),
   gitCommit: (message: string) => invoke<void>('git_commit', { message }),
   gitSync: (action: 'fetch' | 'pull' | 'push', prefer: Prefer | null = null) => invoke<void>('git_sync', { action, prefer }),
+  gitBranches: () => invoke<BranchList>('git_branches'),
+  gitSwitchBranch: (branch: string, remote = false, stash = false) => invoke<SwitchBranchResult>('git_switch_branch', { branch, remote, stash }),
+  gitCreateBranch: (name: string) => invoke<string>('git_create_branch', { name }),
+  gitRenameBranch: (oldName: string, newName: string) => invoke<string>('git_rename_branch', { oldName, newName }),
+  gitDeleteBranch: (name: string, force = false, deleteRemote = false) => invoke<DeleteBranchResult>('git_delete_branch', { name, force, deleteRemote }),
+  gitMergePreview: (branch: string) => invoke<MergePreview>('git_merge_preview', { branch }),
+  gitMergeBranch: (branch: string, prefer: Prefer | null = null) => invoke<MergeResult>('git_merge_branch', { branch, prefer }),
+  gitResolveConflict: (path: string, choice: ConflictChoice) => invoke<boolean>('git_resolve_conflict', { path, choice }),
+  gitAbortMerge: () => invoke<boolean>('git_abort_merge'),
+  gitStashPush: (message: string | null = null) => invoke<boolean>('git_stash_push', { message }),
+  gitStashApply: (reference: string, pop: boolean) => invoke<StashApplyResult>('git_stash_apply', { reference, pop }),
+  gitStashDrop: (reference: string) => invoke<void>('git_stash_drop', { reference }),
   gitPullPreview: () => invoke<PullPreview>('git_pull_preview'),
   tasksLoad: () => invoke<TaskBoard>('tasks_load'),
   tasksSync: (push: boolean) => invoke<TaskBoard>('tasks_sync', { push }),

@@ -261,8 +261,9 @@
     border-color: transparent;
   }
 
-  button.danger:not(:disabled) {
+  button.danger:not(:disabled, [aria-disabled='true']) {
     color: var(--fail);
+    border-color: transparent;
   }
 
   /* In a narrowed menu the shortcut column gives up its room well before the label does. */

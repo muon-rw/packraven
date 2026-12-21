@@ -39,6 +39,7 @@
   import UpdateChangelogDialog from './components/UpdateChangelogDialog.svelte'
   import { ask, message } from '@tauri-apps/plugin-dialog'
   import PackSwitcher from './components/PackSwitcher.svelte'
+  import BranchPicker from './components/BranchPicker.svelte'
   import RavenMark from './components/RavenMark.svelte'
   import ThemeToggle from './components/ThemeToggle.svelte'
   import VersionEditor from './components/VersionEditor.svelte'
@@ -451,6 +452,13 @@
   let canForward = $derived(canGoForward(canOpenView))
   let navAnnouncement = $state('')
 
+  function announce(text: string) {
+    navAnnouncement = ''
+    tick().then(() => {
+      navAnnouncement = text
+    })
+  }
+
   function announceHistoryMove(direction: 'Back' | 'Forward') {
     const dest = focusedView()
     const sub = dest === 'server' ? `, ${serverView.tab}` : dest === 'pack' ? `, ${packSettingsView.tab}` : dest === 'settings' ? `, ${appSettingsView.tab}` : ''
@@ -625,7 +633,7 @@
     return !split && railGhost?.id === layout.panes[0] ? `${label} · split with ${titles[splitCompanion()]}` : label
   }
 
-  let railMenu = $state<{ x: number; y: number; items: MenuItem[]; scroller: EventTarget | null } | null>(null)
+  let railMenu = $state<{ x: number; y: number; label?: string; items: MenuItem[]; scroller: EventTarget | null; onclose?: () => void } | null>(null)
 
   function onRailMenu(event: MouseEvent, id: View, key?: string) {
     event.preventDefault()
@@ -779,15 +787,20 @@
 
       {#if overview}
         <dl class="facts">
-          <div>
-            <dt>Branch</dt>
-            <dd>
-              <span class="file">{overview.branch}</span>
-              {#if overview.ahead}<span class="pending">{overview.ahead} to push</span>{/if}
-              {#if overview.behind}<span class="pending">{overview.behind} to pull</span>{/if}
-              {#if incomingSummary}<span class="pending">{incomingSummary}</span>{/if}
-            </dd>
-          </div>
+          <BranchPicker
+            pack={packs?.active ?? null}
+            branch={overview.branch}
+            ahead={overview.ahead}
+            behind={overview.behind}
+            {incomingSummary}
+            changedCount={overview.changed.length}
+            testRunning={overview.serverRunning || overview.clientRunning || overview.secondClientRunning}
+            inGit={layout.panes.includes('git')}
+            onchange={refresh}
+            onopenGit={() => show('git')}
+            onannounce={announce}
+            onmenu={(menu) => (railMenu = menu)}
+          />
           <div class="clickable" class:open={addonsOpen}>
             <dt>
               <button class="expand" aria-expanded={addonsOpen} aria-controls="addon-breakdown" onclick={() => (addonsOpen = !addonsOpen)}>
@@ -1025,7 +1038,17 @@
 {/if}
 
 {#if railMenu}
-  <ContextMenu x={railMenu.x} y={railMenu.y} label="Pane actions" items={railMenu.items} scroller={railMenu.scroller} onclose={() => (railMenu = null)} />
+  <ContextMenu
+    x={railMenu.x}
+    y={railMenu.y}
+    label={railMenu.label ?? 'Pane actions'}
+    items={railMenu.items}
+    scroller={railMenu.scroller}
+    onclose={() => {
+      railMenu?.onclose?.()
+      railMenu = null
+    }}
+  />
 {/if}
 
 <p class="visually-hidden" role="status" aria-live="polite">{navAnnouncement}</p>
@@ -1122,6 +1145,7 @@
 
   .pack {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
     margin-inline: -10px;
     padding: 14px 10px 8px;
@@ -1144,6 +1168,8 @@
 
   .facts {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     margin: 0 6px;
     border-top: 1px solid var(--rail-edge);
   }

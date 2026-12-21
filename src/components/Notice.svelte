@@ -67,7 +67,7 @@
     min-width: 0;
   }
 
-  .body :global(ul) {
+  .body :global(ul:not([class])) {
     margin: 0;
     padding-left: 18px;
     max-height: 160px;

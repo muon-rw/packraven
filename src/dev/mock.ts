@@ -57,7 +57,32 @@ let trackedIgnored =
     ? ['config/jei/client/jei-client.ini.bak.1', 'config/jei/client/jei-client.ini.bak.2', 'config/jei/jei-colors.ini.bak.1', 'config/jei/recipe-category-sort-order.ini.bak.1']
     : []
 
-const gitStatus = () => ({ branch: 'master', upstream: 'origin/master', ahead: 1, behind: 0, hasCommits: true, hasRemote: true, conflicted: [], ...fx.status, trackedIgnored, staged, unstaged })
+let currentBranch = 'master'
+const localBranches = scenario === 'empty' ? [] : ['master', '1.21.1-balance', 'quest-rework']
+const branchUpstreams: Record<string, string> = scenario === 'empty' ? {} : { master: 'origin/master', '1.21.1-balance': 'origin/1.21.1-balance' }
+const remoteBranches = scenario === 'empty' ? [] : [{ remote: 'origin', name: 'beta-rc2', full: 'origin/beta-rc2' }]
+let merging = false
+let mergeMessage: string | null = null
+let conflictedFiles: { path: string; origPath: null; status: string }[] = []
+const mockStashes: { message: string; when: string; staged: typeof staged; unstaged: typeof unstaged; changed: string[] }[] = []
+
+const listMockStashes = () => mockStashes.map((s, i) => ({ ref: `stash@{${i}}`, message: s.message, when: s.when }))
+
+const gitStatus = () => ({
+  hasRemote: true,
+  ...fx.status,
+  branch: currentBranch,
+  upstream: scenario === 'empty' ? null : (branchUpstreams[currentBranch] ?? null),
+  ahead: scenario === 'dirty' && currentBranch === 'master' ? 1 : 0,
+  behind: 0,
+  hasCommits: scenario !== 'empty',
+  merging,
+  mergeMessage,
+  conflicted: conflictedFiles,
+  trackedIgnored,
+  staged,
+  unstaged,
+})
 
 // Texture changes, so the dirty scenario covers the side-by-side image diff.
 if (scenario === 'dirty') {
@@ -1549,8 +1574,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
       releasesMissingServerPack: releases.filter((r) => r.serverPackMissing).length,
       modListError: null,
       watchError: null,
-      branch: 'master',
-      ahead: scenario === 'dirty' ? 1 : 0,
+      branch: currentBranch,
+      ahead: scenario === 'dirty' && currentBranch === 'master' ? 1 : 0,
       behind: 0,
       incoming: null,
       changed: fx.changed,
@@ -1833,9 +1858,239 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   credentials_status: () => ({ builtInApiKey: true, upload: { source: { kind: 'env', name: 'CURSEFORGE_TOKEN' }, present: true }, modrinth: { source: { kind: 'stored' }, present: scenario !== 'empty' }, github: { source: { kind: 'stored' }, present: true }, keychain: 'Windows Credential Manager' }),
   env_var_names: () => ['APPDATA', 'CF_DOWNLOAD_TOKEN', 'CURSEFORGE_TOKEN', 'PATH'],
   defender_status: () => ({ active: true, exclusionsReadable: false, missing: [], prompt: false }),
-  git_overview: () => ({ status: gitStatus(), commits: fx.commits }),
+  git_overview: () => ({ status: gitStatus(), commits: fx.commits, stashes: listMockStashes() }),
   git_status: () => gitStatus(),
+  git_branches: () => ({
+    hasGit: true,
+    hasCommits: scenario !== 'empty',
+    detached: false,
+    current: currentBranch,
+    local: scenario === 'empty' ? [] : [currentBranch, ...localBranches.filter((b) => b !== currentBranch)],
+    upstreams: { ...branchUpstreams },
+    remote: remoteBranches.filter((r) => !localBranches.includes(r.name)),
+  }),
+  git_switch_branch: (a) => {
+    const target = String(a.branch ?? '').trim()
+    const isRemote = Boolean(a.remote)
+    const shouldStash = Boolean(a.stash)
+    if (!target) throw 'Choose a branch to switch to.'
+    if (merging) throw 'Finish or abort the merge in Git before switching branches.'
+    const dirty = staged.length + unstaged.length > 0
+    if (target === 'quest-rework' && dirty && !shouldStash) {
+      throw `You have uncommitted changes that would be overwritten by switching to ${target}. Stash them, or commit or discard them in Git first.`
+    }
+    let stashed = false
+    if (shouldStash && dirty) {
+      mockStashes.unshift({
+        message: `WIP on ${currentBranch} before switching to ${target}`,
+        when: 'just now',
+        staged: staged.splice(0),
+        unstaged: unstaged.splice(0),
+        changed: fx.changed.splice(0),
+      })
+      stashed = true
+    }
+    if (isRemote) {
+      const found = remoteBranches.find((r) => r.full === target)
+      if (!found) throw `Branch "${target}" doesn't exist.`
+      if (!localBranches.includes(found.name)) localBranches.push(found.name)
+      branchUpstreams[found.name] = found.full
+      currentBranch = found.name
+    } else {
+      if (!localBranches.includes(target)) throw `Branch "${target}" doesn't exist.`
+      currentBranch = target
+    }
+    return { branch: currentBranch, restoredMods: false, stashed }
+  },
+  git_create_branch: (a) => {
+    if (scenario === 'empty') throw 'Make a first commit in Git before creating a branch.'
+    const name = String(a.name ?? '').trim()
+    if (!name) throw 'Enter a branch name.'
+    if (name === 'HEAD') throw 'HEAD is reserved by git. Choose another name.'
+    if (/[\s~^:?*[\]\\]|\.\.|\/\/|@\{|^-|^\/|\/$|\/\.$|\.$|\.lock$/.test(name)) throw `"${name}" isn't a valid git branch name.`
+    if (localBranches.some((b) => b.toLowerCase() === name.toLowerCase())) throw `A branch named "${name}" already exists.`
+    localBranches.push(name)
+    currentBranch = name
+    return name
+  },
+  git_rename_branch: (a) => {
+    const oldName = String(a.oldName ?? '').trim()
+    const newName = String(a.newName ?? '').trim()
+    const idx = localBranches.indexOf(oldName)
+    if (idx < 0) throw `Branch "${oldName}" doesn't exist.`
+    if (!newName) throw 'Enter a branch name.'
+    if (newName === 'HEAD') throw 'HEAD is reserved by git. Choose another name.'
+    if (/[\s~^:?*[\]\\]|\.\.|\/\/|@\{|^-|^\/|\/$|\/\.$|\.$|\.lock$/.test(newName)) throw `"${newName}" isn't a valid git branch name.`
+    if (newName.toLowerCase() !== oldName.toLowerCase() && localBranches.some((b) => b.toLowerCase() === newName.toLowerCase())) {
+      throw `A branch named "${newName}" already exists.`
+    }
+    localBranches[idx] = newName
+    if (branchUpstreams[oldName]) {
+      branchUpstreams[newName] = branchUpstreams[oldName]
+      delete branchUpstreams[oldName]
+    }
+    if (currentBranch === oldName) currentBranch = newName
+    return newName
+  },
+  git_delete_branch: (a) => {
+    const name = String(a.name ?? '').trim()
+    const force = Boolean(a.force)
+    const deleteRemote = Boolean(a.deleteRemote)
+    if (name === currentBranch) throw `Switch to another branch before deleting ${name}.`
+    const idx = localBranches.indexOf(name)
+    if (idx < 0) throw `Branch "${name}" doesn't exist.`
+    if (name === 'quest-rework' && !force) {
+      return { deleted: false, unmerged: true, remoteDeleted: false, remoteWarning: null }
+    }
+    localBranches.splice(idx, 1)
+    const hadUpstream = !!branchUpstreams[name]
+    delete branchUpstreams[name]
+    return { deleted: true, unmerged: false, remoteDeleted: deleteRemote && hadUpstream, remoteWarning: null }
+  },
+  git_merge_preview: (a) => {
+    const source = String(a.branch ?? '').trim()
+    if (merging) throw 'A merge is already in progress. Finish or abort it in Git first.'
+    if (staged.length + unstaged.length > 0) throw `Commit or stash your uncommitted changes before merging ${source}.`
+    if (source === currentBranch) throw `Can't merge ${source} into itself.`
+    if (source === '1.21.1-balance') {
+      return {
+        source,
+        target: currentBranch,
+        alreadyUpToDate: false,
+        fastForward: false,
+        incoming: { added: 1, updated: 1, removed: 0 },
+        conflicts: [{ name: 'Sodium', mine: 'sodium-neoforge-0.6.15.jar', theirs: 'sodium-neoforge-0.6.16.jar' }],
+      }
+    }
+    return { source, target: currentBranch, alreadyUpToDate: false, fastForward: source !== 'quest-rework', incoming: null, conflicts: [] }
+  },
+  git_merge_branch: (a) => {
+    const source = String(a.branch ?? '').trim()
+    const prefer = a.prefer as string | null
+    if (merging) throw 'A merge is already in progress. Finish or abort it in Git first.'
+    if (staged.length + unstaged.length > 0) throw `Commit or stash your uncommitted changes before merging ${source}.`
+    if (source === '1.21.1-balance' && !prefer) {
+      throw 'Both branches changed Sodium. Choose whose versions to keep, then merge again.'
+    }
+    if (source === 'quest-rework') {
+      merging = true
+      mergeMessage = `Merge branch '${source}' into ${currentBranch}`
+      conflictedFiles = [{ path: 'config/fml.toml', origPath: null, status: 'U' }]
+      return { outcome: 'conflicts', conflictedFiles: ['config/fml.toml'], restoredMods: false }
+    }
+    return { outcome: source === '1.21.1-balance' ? 'merged' : 'fastForward', conflictedFiles: [], restoredMods: source === '1.21.1-balance' }
+  },
+  git_resolve_conflict: (a) => {
+    const path = String(a.path ?? '')
+    conflictedFiles = conflictedFiles.filter((c) => c.path !== path)
+    if (!staged.some((c) => c.path === path)) staged.push({ path, status: 'M' })
+    return false
+  },
+  git_abort_merge: () => {
+    merging = false
+    mergeMessage = null
+    conflictedFiles = []
+    return false
+  },
+  git_stash_push: (a) => {
+    if (staged.length + unstaged.length === 0) throw 'There are no uncommitted changes to stash.'
+    const msg = String(a.message ?? '').trim() || `Changes on ${currentBranch}`
+    mockStashes.unshift({ message: msg, when: 'just now', staged: staged.splice(0), unstaged: unstaged.splice(0), changed: fx.changed.splice(0) })
+    return false
+  },
+  git_stash_apply: (a) => {
+    const ref = String(a.reference ?? '')
+    const match = /^stash@\{(\d+)\}$/.exec(ref)
+    const idx = match ? Number(match[1]) : 0
+    const entry = mockStashes[idx]
+    if (!entry) throw `Stash ${ref} doesn't exist.`
+    for (const item of entry.staged) if (!staged.some((c) => c.path === item.path)) staged.push({ ...item })
+    for (const item of entry.unstaged) if (!unstaged.some((c) => c.path === item.path)) unstaged.push({ ...item })
+    for (const path of entry.changed) if (!fx.changed.includes(path)) fx.changed.push(path)
+    if (a.pop) mockStashes.splice(idx, 1)
+    return { conflicts: [], restoredMods: false }
+  },
+  git_stash_drop: (a) => {
+    const ref = String(a.reference ?? '')
+    const match = /^stash@\{(\d+)\}$/.exec(ref)
+    const idx = match ? Number(match[1]) : 0
+    if (!mockStashes[idx]) throw `Stash ${ref} doesn't exist.`
+    mockStashes.splice(idx, 1)
+  },
+  git_stage: (a) => {
+    const paths = (a.paths as string[]) ?? []
+    for (const path of paths) {
+      conflictedFiles = conflictedFiles.filter((c) => c.path !== path)
+      const idx = unstaged.findIndex((c) => c.path === path)
+      if (idx >= 0) {
+        const [item] = unstaged.splice(idx, 1)
+        if (!staged.some((c) => c.path === path)) staged.push(item)
+      } else if (!staged.some((c) => c.path === path)) {
+        staged.push({ path, status: 'M' })
+      }
+    }
+  },
+  git_unstage: (a) => {
+    const paths = (a.paths as string[]) ?? []
+    for (const path of paths) {
+      const idx = staged.findIndex((c) => c.path === path)
+      if (idx >= 0) {
+        const [item] = staged.splice(idx, 1)
+        if (!unstaged.some((c) => c.path === path)) unstaged.push(item)
+      }
+    }
+  },
+  git_commit: (a) => {
+    const msg = String(a.message ?? '').trim() || 'Commit'
+    staged.splice(0)
+    merging = false
+    mergeMessage = null
+    conflictedFiles = []
+    fx.commits.unshift({ hash: 'deadbeef1234', short: 'deadbee', author: 'muon-rw', when: 'just now', subject: msg.split('\n')[0] })
+    mockJob('git', [`git commit -m "${msg.split('\n')[0]}"`], `Committed "${msg.split('\n')[0]}"`, () => {})
+  },
+  git_sync: (a) => {
+    const action = String(a.action ?? 'fetch')
+    mockJob('git', [`git ${action}`], action === 'push' ? 'Pushed' : action === 'pull' ? 'Pulled' : 'Fetched', () => {
+      if (action === 'push') branchUpstreams[currentBranch] = `origin/${currentBranch}`
+    })
+  },
   git_diff: (a) => diffFor(String(a.path), Boolean(a.staged)),
+  git_commit_detail: (a) => {
+    const hash = String(a.hash ?? '')
+    const found = (fx.commits as { hash: string; short: string; author: string; when: string; subject: string }[]).find((c) => c.hash === hash)
+    return {
+      hash,
+      short: found?.short ?? hash.slice(0, 7),
+      author: found?.author ?? 'muon-rw',
+      when: found?.when ?? 'recently',
+      subject: found?.subject ?? 'Commit',
+      body: '',
+      truncated: false,
+      files: [
+        {
+          path: 'config/shouldersurfing-client.toml',
+          origPath: null,
+          status: 'M',
+          patch:
+            'diff --git a/config/shouldersurfing-client.toml b/config/shouldersurfing-client.toml\n--- a/config/shouldersurfing-client.toml\n+++ b/config/shouldersurfing-client.toml\n@@ -10,4 +10,4 @@\n [camera]\n-offset_x = 0.75\n+offset_x = 0.65\n offset_y = 0.0\n',
+          binary: false,
+          truncated: false,
+          omitted: false,
+        },
+        {
+          path: 'mods.lock.json',
+          origPath: null,
+          status: 'M',
+          patch:
+            'diff --git a/mods.lock.json b/mods.lock.json\n--- a/mods.lock.json\n+++ b/mods.lock.json\n@@ -140,3 +140,3 @@\n     "name": "Sodium",\n-    "file": "sodium-neoforge-0.6.13.jar"\n+    "file": "sodium-neoforge-0.6.15.jar"\n   }\n',
+          binary: false,
+          truncated: false,
+          omitted: false,
+        },
+      ],
+    }
+  },
   git_blob: (a) => dataUrlBytes(mockImage(String(a.path), a.version === 'head' || String(a.path).includes('feather'))),
   git_apply_lines: (a) => console.info('[mock] applied lines', a.action, a.path, a.selected),
   list_dir: (a) => listDir(String(a.path)),

@@ -2,9 +2,11 @@
   import { hostsOf, notOnHostsSummary } from '../lib/modsync'
   import Notice from '../components/Notice.svelte'
   import { onMount, untrack } from 'svelte'
+  import { listen } from '@tauri-apps/api/event'
   import { open } from '@tauri-apps/plugin-dialog'
   import { api, errorText, type Overview } from '../lib/api'
   import { changesCache } from '../lib/changesCache.svelte'
+  import { gitCache } from '../lib/gitCache.svelte'
   import { shortcut } from '../lib/platform'
   import { appSettingsView, nav, packSettingsView } from '../lib/nav.svelte'
   import RenderedChangelog from '../components/RenderedChangelog.svelte'
@@ -35,13 +37,7 @@
     if (changesCache.pack === pack) changesCache.notes = notes
   })
 
-  onMount(() => {
-    api.credentialsStatus().then(
-      (c) => {
-        if (changesCache.pack === pack) changesCache.keys = { upload: c.upload.present, modrinth: c.modrinth.present }
-      },
-      () => {},
-    )
+  function loadNotes() {
     api
       .getNotes()
       .catch(() => '')
@@ -52,7 +48,40 @@
         savedNotes = fresh
         changesCache.savedNotes = fresh
       })
+  }
+
+  onMount(() => {
+    api.credentialsStatus().then(
+      (c) => {
+        if (changesCache.pack === pack) changesCache.keys = { upload: c.upload.present, modrinth: c.modrinth.present }
+      },
+      () => {},
+    )
+    loadNotes()
     loadDiff()
+    const unlistenFs = listen<{ paths: string[] }>('fs-change', ({ payload }) => {
+      if (payload.paths.includes('changelog.md')) loadNotes()
+    })
+    const unlistenGit = listen('git-change', () => {
+      loadNotes()
+      loadDiff()
+    })
+    return () => {
+      unlistenFs.then((stop) => stop())
+      unlistenGit.then((stop) => stop())
+    }
+  })
+
+  // Reload notes and mod diff immediately when you switch, merge, or stash branches in packraven.
+  let seenRevision = gitCache.revision
+  $effect(() => {
+    const rev = gitCache.revision
+    if (rev === seenRevision) return
+    seenRevision = rev
+    untrack(() => {
+      loadNotes()
+      loadDiff()
+    })
   })
 
   // Before the first release we list what publishing needs here, where the work starts, rather

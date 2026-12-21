@@ -342,6 +342,13 @@ export async function onDiskChange(paths: string[]) {
   }
 }
 
+export async function refreshOpenTabs() {
+  const paths = workspace.tabs.map((t) => t.path)
+  if (paths.length) await onDiskChange(paths)
+  fs.dirs = ['', ...new Set(paths.flatMap((p) => [parentDir(p), p]))]
+  fs.seq++
+}
+
 let watching: Promise<unknown> | null = null
 
 export function startWatching() {

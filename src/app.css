@@ -294,6 +294,11 @@ button.danger:not(:disabled, [aria-disabled='true']) {
   border-color: color-mix(in srgb, var(--fail) 75%, var(--paper));
 }
 
+button.danger:hover:not(:disabled, [aria-disabled='true']) {
+  background: var(--fail-fill);
+  border-color: var(--fail-border);
+}
+
 button.quiet {
   color: var(--muted);
   background: transparent;

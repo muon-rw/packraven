@@ -3,8 +3,8 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { revealItemInDir } from '@tauri-apps/plugin-opener'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { api, errorText, type FileChange, type GitDiff, type LineAction, type ModConflict, type Prefer, type UntrackPreview } from '../lib/api'
-  import { gitCache, gitDiffCache } from '../lib/gitCache.svelte'
+  import { api, errorText, type CommitDetail, type ConflictChoice, type FileChange, type GitDiff, type LineAction, type ModConflict, type Prefer, type UntrackPreview } from '../lib/api'
+  import { gitCache, gitCommitCache, gitDiffCache } from '../lib/gitCache.svelte'
   import { job, onJobEnd } from '../lib/jobs.svelte'
   import { nav, showInFiles } from '../lib/nav.svelte'
   import { confirmDiscard, discardChanges, ignoreItems, stopTracking, untrackItems, untrackLabel, untrackedNotice, type Feedback } from '../lib/gitActions'
@@ -28,6 +28,7 @@
   import { BACK_PRIORITY, useBack } from '../lib/back.svelte'
   import { paneFocus } from '../lib/panes.svelte'
   import { presenceContext } from '../lib/presence.svelte'
+  import { refreshOpenTabs } from '../lib/workspace.svelte'
 
   let { pack, onchange }: { pack: string | null; onchange: () => void } = $props()
 
@@ -42,15 +43,42 @@
     gitCache.pack = pack
     gitCache.status = null
     gitCache.commits = []
+    gitCache.stashes = []
     gitDiffCache.clear()
+    gitCommitCache.clear()
   })
 
   let status = $derived(gitCache.status)
   let commits = $derived(gitCache.commits)
+  let stashes = $derived(gitCache.stashes)
   // Selection keys are the group and path, with a trailing slash for folder rows in the tree.
   const keys = new SvelteSet<string>()
   const picker = new RangeSelection(keys)
   const inFocusedPane = paneFocus()
+
+  useBack(BACK_PRIORITY.prompt, () => {
+    if (!inFocusedPane()) return false
+    if (stashing) {
+      if (busy) return true
+      cancelStash(true)
+      return true
+    }
+    if (mergeConflicts) {
+      mergeConflicts = null
+      return true
+    }
+    if (conflicts) {
+      conflicts = null
+      return true
+    }
+    return false
+  })
+
+  useBack(BACK_PRIORITY.detail, () => {
+    if (!inFocusedPane() || !selectedCommit) return false
+    closeCommit()
+    return true
+  })
 
   useBack(BACK_PRIORITY.selection, () => {
     if (!inFocusedPane() || keys.size <= 1) return false
@@ -62,6 +90,13 @@
   let layout = $state<Layout>(storedLayout())
   let diff = $state<GitDiff | null>(null)
   let diffLoading = $state(false)
+  let diffEl = $state<HTMLElement>()
+  let selectedCommit = $state<string | null>(null)
+  let commitDetail = $state<CommitDetail | null>(null)
+  let commitLoading = $state(false)
+  let commitError = $state<string | null>(null)
+  let commitSeq = 0
+  let focusedCommit = $state<string | null>(null)
   let message = $state('')
   let error = $state<string | null>(null)
   let loadError = $state<string | null>(null)
@@ -69,7 +104,14 @@
   let notice = $state<string | null>(null)
   let menu = $state<{ x: number; y: number; items: MenuItem[]; scroller: EventTarget | null } | null>(null)
   let conflicts = $state<ModConflict[] | null>(null)
+  let mergeConflicts = $state<{ source: string; conflicts: ModConflict[] } | null>(null)
   let checkingPull = $state(false)
+  let workingOp = $state<string | null>(null)
+  let stashing = $state(false)
+  let stashMessage = $state('')
+  let stashInputEl = $state<HTMLInputElement>()
+  let stashTriggerEl = $state<HTMLButtonElement>()
+  let okNotice = $state<string | null>(null)
   let reviewingIgnored = $state<string[] | null>(null)
   let untracked = $state<string[] | null>(null)
   let untrackedNoticeEl = $state<HTMLElement>()
@@ -102,6 +144,10 @@
       appliedLoadSeq = seq
       gitCache.status = result.status
       gitCache.commits = result.commits
+      gitCache.stashes = result.stashes
+      if (result.status.merging && result.status.conflicted.length === 0 && !message.trim() && result.status.mergeMessage) {
+        message = result.status.mergeMessage
+      }
       loadError = null
       for (const key of [...keys]) if (!changesFor(key).length) keys.delete(key)
     } catch (e) {
@@ -125,9 +171,9 @@
   let splitTotal = $derived(workWidth - SIDE_GAP)
   let sideMax = $derived(splitTotal - DIFF_MIN)
   let sideWidth = $derived(clamp(sideSplit.value ?? splitTotal * 0.34, SIDE_MIN, sideMax))
-  // Below this, the diff beside the list would be too narrow to read, as in half of a split, so we
-  // stack the diff under the list.
-  let stacked = $derived(workWidth > 0 && workWidth < SIDE_MIN + SIDE_GAP + 200)
+  // Below this, the diff beside the list would be too narrow to read (including 960@125% zoom),
+  // so we stack the diff under the list.
+  let stacked = $derived(workWidth > 0 && workWidth < SIDE_MIN + SIDE_GAP + 300)
 
   function storedLayout(): Layout {
     try {
@@ -178,7 +224,17 @@
     return () => clearInterval(timer)
   })
 
+  // Reload right away when you switch or create a branch from the rail.
+  let seenRevision = gitCache.revision
+  $effect(() => {
+    const rev = gitCache.revision
+    if (rev === seenRevision) return
+    seenRevision = rev
+    load()
+  })
+
   onJobEnd('git', (phase) => {
+    gitCache.revision++
     load()
     onchange()
     if (phase === 'done' && lastAction === 'commit') message = ''
@@ -232,6 +288,90 @@
     loadDiff(current, true)
   })
 
+  // BranchPicker's "Merge into <current>..." hands off to Git via nav.mergeBranch.
+  $effect(() => {
+    const source = nav.mergeBranch
+    if (!source) return
+    nav.mergeBranch = null
+    untrack(() => startMerge(source))
+  })
+
+  function loadCommitDetail(hash: string) {
+    const seq = ++commitSeq
+    const cached = gitCache.pack === pack ? gitCommitCache.get(hash) : undefined
+    if (cached) {
+      commitDetail = cached
+      commitError = null
+      commitLoading = false
+      return
+    }
+    commitDetail = null
+    commitError = null
+    commitLoading = true
+    api
+      .gitCommitDetail(hash)
+      .then((detail) => {
+        if (seq !== commitSeq || selectedCommit !== hash) return
+        if (gitCache.pack === pack) gitCommitCache.set(hash, detail)
+        commitDetail = detail
+      })
+      .catch((e) => {
+        if (seq === commitSeq && selectedCommit === hash) commitError = errorText(e)
+      })
+      .finally(() => {
+        if (seq === commitSeq && selectedCommit === hash) commitLoading = false
+      })
+  }
+
+  $effect(() => {
+    const hash = selectedCommit
+    if (!hash) {
+      commitDetail = null
+      commitError = null
+      commitLoading = false
+      return
+    }
+    untrack(() => loadCommitDetail(hash))
+  })
+
+  function closeCommit() {
+    const closing = selectedCommit
+    const restore = !!diffEl?.contains(document.activeElement) || document.activeElement === document.body
+    selectedCommit = null
+    commitDetail = null
+    commitError = null
+    if (restore && closing) {
+      focusedCommit = closing
+      tick().then(() => document.querySelector<HTMLElement>(`ol.history [data-hash="${CSS.escape(closing)}"]`)?.focus({ preventScroll: true }))
+    }
+  }
+
+  function selectCommit(hash: string) {
+    keys.clear()
+    focused = null
+    focusedCommit = hash
+    if (selectedCommit === hash) closeCommit()
+    else selectedCommit = hash
+  }
+
+  function onHistoryKey(event: KeyboardEvent) {
+    if (!commits.length) return
+    const index = commits.findIndex((c) => c.hash === (focusedCommit ?? selectedCommit ?? commits[0].hash))
+    if (index < 0) return
+    const focusAt = (to: number) => {
+      const target = commits[Math.max(0, Math.min(to, commits.length - 1))]
+      if (!target) return
+      focusedCommit = target.hash
+      tick().then(() => document.querySelector<HTMLElement>(`ol.history [data-hash="${CSS.escape(target.hash)}"]`)?.focus())
+    }
+    if (event.key === 'ArrowDown') focusAt(index + 1)
+    else if (event.key === 'ArrowUp') focusAt(index - 1)
+    else if (event.key === 'Home') focusAt(0)
+    else if (event.key === 'End') focusAt(commits.length - 1)
+    else return
+    event.preventDefault()
+  }
+
   // The Files tree's "Show diff" sends you here with a path to select.
   $effect(() => {
     const path = nav.diffPath
@@ -239,6 +379,7 @@
     nav.diffPath = null
     const group: Group | null = status.unstaged.some((c) => c.path === path) ? 'unstaged' : status.staged.some((c) => c.path === path) ? 'staged' : null
     if (!group) return
+    selectedCommit = null
     for (let at = path.indexOf('/'); at > 0; at = path.indexOf('/', at + 1)) collapsed.delete(`${group}:${path.slice(0, at)}`)
     const key = keyOf(group, { path, isDir: false })
     picker.only(key)
@@ -250,6 +391,7 @@
     try {
       error = null
       notice = null
+      okNotice = null
       untracked = null
       await action()
       await load()
@@ -344,6 +486,7 @@
   }
 
   function onRowClick(event: MouseEvent, group: Group, row: ChangeRow) {
+    selectedCommit = null
     const key = keyOf(group, row)
     focused = key
     picker.click(event, key, order[group])
@@ -365,6 +508,7 @@
     if (!row) return
     const key = list[index]
     const move = (to: number) => {
+      selectedCommit = null
       const target = list[Math.max(0, Math.min(to, list.length - 1))]
       if (event.shiftKey) picker.range(list, target)
       else picker.only(target)
@@ -373,6 +517,7 @@
     const ensureSelected = () => keys.has(key) || picker.only(key)
     const folderOpen = row.isDir && !collapsed.has(`${group}:${row.path}`)
     if (commandKey(event) && event.key.toLowerCase() === 'a') {
+      selectedCommit = null
       picker.replace(list)
     } else if (event.key === 'ArrowDown') {
       move(index + 1)
@@ -390,6 +535,7 @@
     } else if (event.key === 'ArrowLeft' && row.depth > 0) {
       move(rowsByGroup[group].findLastIndex((r, i) => i < index && r.depth === row.depth - 1))
     } else if (event.key === ' ') {
+      selectedCommit = null
       if (commandKey(event)) picker.toggle(key)
       else if (event.shiftKey) picker.range(list, key)
       else picker.only(key)
@@ -413,6 +559,7 @@
   function onRowMenu(event: MouseEvent, group: Group, row: ChangeRow) {
     event.preventDefault()
     event.stopPropagation()
+    selectedCommit = null
     const key = keyOf(group, row)
     if (!keys.has(key)) picker.only(key)
     focused = key
@@ -550,28 +697,214 @@
     await run(() => api.gitSync('pull', prefer))
   }
 
+  async function startMerge(source: string) {
+    error = null
+    notice = null
+    okNotice = null
+    mergeConflicts = null
+    workingOp = `merge:${source}`
+    try {
+      const preview = await api.gitMergePreview(source)
+      if (preview.alreadyUpToDate) {
+        notice = `${preview.target} already includes everything from ${preview.source}.`
+        return
+      }
+      if (preview.conflicts.length) {
+        mergeConflicts = { source: preview.source, conflicts: preview.conflicts }
+        return
+      }
+      await runMerge(preview.source, null)
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  async function runMerge(source: string, prefer: Prefer | null) {
+    mergeConflicts = null
+    workingOp = `merge:${source}`
+    try {
+      error = null
+      notice = null
+      okNotice = null
+      const result = await api.gitMergeBranch(source, prefer)
+      gitDiffCache.clear()
+      gitCache.revision++
+      await Promise.all([load(), refreshOpenTabs()])
+      onchange()
+      if (result.outcome === 'upToDate') {
+        notice = `Already up to date with ${source}.`
+      } else if (result.outcome !== 'conflicts') {
+        okNotice = result.restoredMods ? `Merged ${source} and restored mods.` : `Merged ${source}.`
+      }
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  async function resolveConflict(path: string, choice: ConflictChoice) {
+    workingOp = `resolve:${path}`
+    try {
+      error = null
+      notice = null
+      const restored = await api.gitResolveConflict(path, choice)
+      gitDiffCache.clear()
+      await Promise.all([load(), refreshOpenTabs()])
+      onchange()
+      okNotice = restored
+        ? `Kept ${choice === 'ours' ? 'yours' : 'theirs'} for ${path} and restored mods.`
+        : `Kept ${choice === 'ours' ? 'yours' : 'theirs'} for ${path} and marked it resolved.`
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  async function abortMerge() {
+    const confirmed = await ask('Abort this merge? Any conflict resolutions you made since starting it will be discarded.', {
+      title: 'Abort merge',
+      kind: 'warning',
+      okLabel: 'Abort merge',
+      cancelLabel: 'Keep resolving',
+    })
+    if (!confirmed) return
+    workingOp = 'abort-merge'
+    try {
+      error = null
+      notice = null
+      await api.gitAbortMerge()
+      message = ''
+      gitDiffCache.clear()
+      gitCache.revision++
+      await Promise.all([load(), refreshOpenTabs()])
+      onchange()
+      okNotice = 'Aborted the merge.'
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  function startStash() {
+    stashing = true
+    stashMessage = ''
+    tick().then(() => stashInputEl?.focus())
+  }
+
+  function cancelStash(refocus: boolean) {
+    stashing = false
+    stashMessage = ''
+    if (refocus) tick().then(() => stashTriggerEl?.focus())
+  }
+
+  async function submitStash(event: SubmitEvent) {
+    event.preventDefault()
+    if (busy) return
+    workingOp = 'stash-push'
+    try {
+      error = null
+      notice = null
+      const restored = await api.gitStashPush(stashMessage.trim() || null)
+      stashing = false
+      stashMessage = ''
+      gitDiffCache.clear()
+      gitCache.revision++
+      await Promise.all([load(), refreshOpenTabs()])
+      onchange()
+      okNotice = restored ? 'Stashed your changes and restored mods to HEAD.' : 'Stashed your changes.'
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  async function applyStash(reference: string, pop: boolean) {
+    workingOp = `stash:${reference}`
+    try {
+      error = null
+      notice = null
+      const result = await api.gitStashApply(reference, pop)
+      gitDiffCache.clear()
+      gitCache.revision++
+      await Promise.all([load(), refreshOpenTabs()])
+      onchange()
+      if (!result.conflicts.length) {
+        okNotice = result.restoredMods
+          ? `${pop ? 'Popped' : 'Applied'} ${reference} and restored its mods.`
+          : `${pop ? 'Popped' : 'Applied'} ${reference}.`
+      }
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
+  async function dropStash(reference: string, label: string) {
+    const confirmed = await ask(`Drop ${reference} ("${label}")? This deletes the stashed changes and can't be undone.`, {
+      title: 'Drop stash',
+      kind: 'warning',
+      okLabel: 'Drop stash',
+      cancelLabel: 'Cancel',
+    })
+    if (!confirmed) return
+    workingOp = `stash:${reference}`
+    try {
+      error = null
+      notice = null
+      await api.gitStashDrop(reference)
+      await load()
+      okNotice = `Dropped ${reference}.`
+    } catch (e) {
+      error = errorText(e)
+    } finally {
+      workingOp = null
+    }
+  }
+
   function split(path: string) {
     const index = path.lastIndexOf('/')
     return index < 0 ? { dir: '', name: path } : { dir: path.slice(0, index + 1), name: path.slice(index + 1) }
   }
 
-  let busy = $derived(job('git').phase === 'running' || checkingPull)
-  let canCommit = $derived(!busy && !!status?.staged.length && message.trim().length > 0)
+  let busy = $derived(job('git').phase === 'running' || checkingPull || !!workingOp)
+  let uncommittedCount = $derived((status?.staged.length ?? 0) + (status?.unstaged.length ?? 0))
+  let hasUncommitted = $derived(uncommittedCount > 0)
+  let detachedHead = $derived(status?.branch === 'HEAD')
+  let readyToFinishMerge = $derived(!!status?.merging && status.conflicted.length === 0)
+  let canCommit = $derived(!busy && (!!status?.staged.length || readyToFinishMerge) && !status?.conflicted.length && message.trim().length > 0)
   let commitHint = $derived(
-    !status?.staged.length
-      ? status?.unstaged.length
-        ? 'Stage something, then you can commit it.'
-        : 'Nothing to commit.'
-      : !message.trim()
-        ? 'Write a message describing the change.'
-        : null,
+    status?.conflicted.length
+      ? 'Resolve all merge conflicts before committing.'
+      : !status?.staged.length && !readyToFinishMerge
+        ? status?.unstaged.length
+          ? 'Stage something, then you can commit it.'
+          : 'Nothing to commit.'
+        : !message.trim()
+          ? 'Write a message describing the change.'
+          : null,
   )
+  let publishBranch = $derived(!!status?.hasRemote && status.hasCommits && !status.upstream)
   let groupChanges = $derived({ staged: status?.staged ?? [], unstaged: status?.unstaged ?? [] })
   let rowsByGroup = $derived({
     staged: changeRows(groupChanges.staged, layout === 'tree', (dir) => collapsed.has(`staged:${dir}`)),
     unstaged: changeRows(groupChanges.unstaged, layout === 'tree', (dir) => collapsed.has(`unstaged:${dir}`)),
   })
   let order = $derived({ staged: rowsByGroup.staged.map((r) => keyOf('staged', r)), unstaged: rowsByGroup.unstaged.map((r) => keyOf('unstaged', r)) })
+  let historyTabStop = $derived(
+    focusedCommit && commits.some((c) => c.hash === focusedCommit)
+      ? focusedCommit
+      : selectedCommit && commits.some((c) => c.hash === selectedCommit)
+        ? selectedCommit
+        : commits[0]?.hash ?? null,
+  )
+  let selectedCommitMeta = $derived(selectedCommit ? commits.find((c) => c.hash === selectedCommit) ?? null : null)
   let tabStop = $derived({
     staged: focused && order.staged.includes(focused) ? focused : order.staged[0],
     unstaged: focused && order.unstaged.includes(focused) ? focused : order.unstaged[0],
@@ -613,7 +946,7 @@
 
   $effect(() => {
     presenceContext.gitFile = selected?.path ?? null
-    presenceContext.gitConflicts = !!conflicts
+    presenceContext.gitConflicts = !!conflicts || !!mergeConflicts || !!status?.conflicted.length
     return () => {
       presenceContext.gitFile = null
       presenceContext.gitConflicts = false
@@ -677,11 +1010,20 @@
     <div>
       <h2>Git</h2>
       <p class="muted">
-        On <span class="file">{status?.branch ?? 'no branch'}</span>.
+        {#if detachedHead}
+          <button type="button" class="branch-link file" title="Switch or create a branch" onclick={() => (nav.openBranches = true)}>Detached HEAD</button>.
+        {:else}
+          On
+          <button type="button" class="branch-link file" title="Switch or create a branch" onclick={() => (nav.openBranches = true)}>
+            {status?.branch ?? 'no branch'}
+          </button>.
+        {/if}
         {#if !status?.hasRemote}
           No remote set, so there's nowhere to push yet.
+        {:else if !status.hasCommits}
+          No commits yet.
         {:else if !status.upstream}
-          Not pushed yet. Push to create the branch on the remote.
+          Not pushed yet. Publish the branch to create it on the remote.
         {:else if status.ahead || status.behind}
           {[status.ahead && `${status.ahead} to push`, status.behind && `${status.behind} to pull`].filter(Boolean).join(', ')}.
         {:else}
@@ -692,12 +1034,47 @@
     <div class="sync">
       <button disabled={busy || !status?.hasRemote} onclick={() => sync('fetch')} class:busy={busy && lastAction === 'fetch'}>Fetch</button>
       <button disabled={busy || !status?.upstream} onclick={pull} class:busy={busy && lastAction === 'pull'} class:primary={!!status?.behind}>Pull</button>
-      <button disabled={busy || !status?.hasRemote || !status?.hasCommits} onclick={() => sync('push')} class:busy={busy && lastAction === 'push'} class:primary={!!status?.ahead && !status?.behind}>Push</button>
+      <button
+        disabled={busy || !status?.hasRemote || !status?.hasCommits}
+        onclick={() => sync('push')}
+        class:busy={busy && lastAction === 'push'}
+        class:primary={publishBranch || (!!status?.ahead && !status?.behind)}
+      >
+        {publishBranch ? 'Publish branch' : 'Push'}
+      </button>
     </div>
   </header>
 
+  {#if mergeConflicts}
+    {@const activeMerge = mergeConflicts}
+    <Notice tone="warn" live={false}>
+      <div class="conflicts">
+        <p>
+          Both <span class="file">{status?.branch ?? 'this branch'}</span> and <span class="file">{activeMerge.source}</span> changed
+          {activeMerge.conflicts.length === 1 ? 'this mod' : `these ${activeMerge.conflicts.length} mods`}. Choose whose versions to keep; packraven keeps every other change from both sides.
+        </p>
+        <ul class="conflict-list">
+          {#each activeMerge.conflicts as conflict (conflict.name)}
+            <li>
+              <span class="file">{conflict.name}</span>
+              <dl>
+                <dt>Yours ({status?.branch ?? 'current'})</dt><dd class:file={!!conflict.mine}>{conflict.mine ?? 'Removed'}</dd>
+                <dt>Theirs ({activeMerge.source})</dt><dd class:file={!!conflict.theirs}>{conflict.theirs ?? 'Removed'}</dd>
+              </dl>
+            </li>
+          {/each}
+        </ul>
+        <div class="conflict-actions">
+          <button disabled={busy} onclick={() => runMerge(activeMerge.source, 'mine')}>Merge, keeping yours</button>
+          <button disabled={busy} onclick={() => runMerge(activeMerge.source, 'theirs')}>Merge, keeping theirs</button>
+          <button class="quiet" onclick={() => (mergeConflicts = null)}>Cancel</button>
+        </div>
+      </div>
+    </Notice>
+  {/if}
+
   {#if conflicts}
-    <Notice tone="warn">
+    <Notice tone="warn" live={false}>
       <div class="conflicts">
         <p>
           You and the remote both changed {conflicts.length === 1 ? 'this mod' : `these ${conflicts.length} mods`}. Choose whose versions to keep; packraven
@@ -739,13 +1116,18 @@
       <div class="commit-row">
         <span id="commit-hint" class="muted small">{commitHint ?? `Press ${shortcut('Ctrl+Enter')} to commit.`}</span>
         <button type="submit" class="primary" class:busy={busy && lastAction === 'commit'} disabled={!canCommit}>
-          {busy && lastAction === 'commit' ? 'Committing' : `Commit ${status?.staged.length ?? 0} ${status?.staged.length === 1 ? 'file' : 'files'}`}
+          {busy && lastAction === 'commit'
+            ? 'Committing'
+            : readyToFinishMerge
+              ? 'Complete merge'
+              : `Commit ${status?.staged.length ?? 0} ${status?.staged.length === 1 ? 'file' : 'files'}`}
         </button>
       </div>
     </form>
 
     {#if error}<Notice tone="error"><p>{error}</p></Notice>{/if}
     {#if loadError}<Notice tone="error"><p>Couldn't read the repository: {loadError}</p></Notice>{/if}
+    {#if okNotice}<Notice tone="ok"><p>{okNotice}</p></Notice>{/if}
     {#if notice}<Notice tone="warn"><p>{notice}</p></Notice>{/if}
     {#if untracked}
       <div class="focus-target" tabindex="-1" bind:this={untrackedNoticeEl}>
@@ -753,25 +1135,87 @@
       </div>
     {/if}
     {#if gitJob.phase === 'failed'}<Notice tone="error"><p><LinkedText text={gitJob.message ?? ''} /></p></Notice>{/if}
-    {#if status?.conflicted.length}
-      <Notice tone="warn"><p>{status.conflicted.length === 1 ? '1 file has a merge conflict' : `${status.conflicted.length} files have merge conflicts`}. Resolve them in an editor, then stage them.</p></Notice>
+    {#if status?.conflicted.length || status?.merging}
+      <Notice tone="warn" live={false}>
+        <div class="merge-panel">
+          <p>
+            {#if status.conflicted.length}
+              {status.conflicted.length === 1 ? '1 file has a merge conflict.' : `${status.conflicted.length} files have merge conflicts.`}
+              Resolve {status.conflicted.length === 1 ? 'it' : 'them'} in Files or pick a side below.
+            {:else}
+              All merge conflicts are resolved. Commit above to finish the merge.
+            {/if}
+          </p>
+          {#if status.conflicted.length}
+            <ul class="conflict-files" aria-label="Conflicted files">
+              {#each status.conflicted as file (file.path)}
+                <li>
+                  <span class="file path-text" title={file.path}>{file.path}</span>
+                  <span class="conflict-file-actions">
+                    <button type="button" class="small-btn" aria-label="Open {file.path} in Files" disabled={busy} onclick={() => showInFiles(file.path)}>Open in Files</button>
+                    <button type="button" class="small-btn" aria-label="Keep yours for {file.path}" disabled={busy} onclick={() => resolveConflict(file.path, 'ours')}>Keep yours</button>
+                    <button type="button" class="small-btn" aria-label="Keep theirs for {file.path}" disabled={busy} onclick={() => resolveConflict(file.path, 'theirs')}>Keep theirs</button>
+                    <button type="button" class="small-btn" aria-label="Mark {file.path} resolved" disabled={busy} onclick={() => stage([file])}>Mark resolved</button>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if status.merging}
+            <div class="merge-foot">
+              <button type="button" class="danger small-btn" disabled={busy} onclick={abortMerge}>Abort merge</button>
+            </div>
+          {/if}
+        </div>
+      </Notice>
     {/if}
     {#if status?.trackedIgnored.length}
       {@const ignoredCount = status.trackedIgnored.length}
       <Notice tone="warn">
         <p>
-          Git still tracks {ignoredCount === 1 ? '1 file' : `${ignoredCount} files`} your .gitignore leaves out.
+          Git is still tracking {ignoredCount === 1 ? '1 file' : `${ignoredCount} files`} your .gitignore leaves out.
           <button class="link" onclick={() => (reviewingIgnored = [...status!.trackedIgnored])}>Review…</button>
         </p>
       </Notice>
     {/if}
 
     <div class="layout-row">
+      {#if hasUncommitted}
+        <button
+          bind:this={stashTriggerEl}
+          type="button"
+          class="link stash-trigger"
+          aria-expanded={stashing}
+          disabled={busy}
+          onclick={() => (stashing ? cancelStash(false) : startStash())}
+        >
+          Stash changes…
+        </button>
+      {/if}
       <span class="modes" role="group" aria-label="Show changes as">
         <button class="mode" aria-pressed={layout === 'list'} onclick={() => setLayout('list')}>List</button>
         <button class="mode" aria-pressed={layout === 'tree'} onclick={() => setLayout('tree')}>Tree</button>
       </span>
     </div>
+
+    {#if stashing}
+      <form class="stash-form" onsubmit={submitStash}>
+        <label for="stash-message">Stash all {uncommittedCount} {uncommittedCount === 1 ? 'change' : 'changes'}</label>
+        <input
+          id="stash-message"
+          bind:this={stashInputEl}
+          bind:value={stashMessage}
+          type="text"
+          placeholder="Optional note"
+          aria-label="Stash description"
+          disabled={busy}
+        />
+        <div class="stash-form-actions">
+          <button type="submit" class="primary small-btn" class:busy={workingOp === 'stash-push'} disabled={busy}>Stash</button>
+          <button type="button" class="quiet small-btn" disabled={busy} onclick={() => cancelStash(true)}>Cancel</button>
+        </div>
+      </form>
+    {/if}
 
     <section class="group" aria-labelledby="staged-heading">
       <div class="group-head">
@@ -808,14 +1252,74 @@
       </section>
     {/if}
 
+    {#if stashes.length}
+      <section class="group" aria-labelledby="stashes-heading">
+        <h3 id="stashes-heading">Stashes <span class="count">{stashes.length}</span></h3>
+        <ol class="stashes">
+          {#each stashes as stash (stash.ref)}
+            <li>
+              <div class="stash-meta">
+                <span class="subject" title={stash.message}>{stash.message}</span>
+                <span class="muted small"><span class="file">{stash.ref}</span> · {stash.when}</span>
+              </div>
+              <div class="stash-actions">
+                <button
+                  type="button"
+                  class="small-btn"
+                  aria-label="Pop {stash.ref}: {stash.message}"
+                  title="Apply these changes and remove the stash"
+                  disabled={busy}
+                  onclick={() => applyStash(stash.ref, true)}
+                >
+                  Pop
+                </button>
+                <button
+                  type="button"
+                  class="small-btn"
+                  aria-label="Apply {stash.ref}: {stash.message}"
+                  title="Apply these changes and keep the stash"
+                  disabled={busy}
+                  onclick={() => applyStash(stash.ref, false)}
+                >
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  class="small-btn danger"
+                  aria-label="Drop {stash.ref}: {stash.message}"
+                  title="Delete this stash"
+                  disabled={busy}
+                  onclick={() => dropStash(stash.ref, stash.message)}
+                >
+                  Drop
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ol>
+      </section>
+    {/if}
+
     <section class="group" aria-labelledby="history-heading">
       <h3 id="history-heading">Recent commits</h3>
       {#if commits.length}
-        <ol class="history">
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions (roving arrow-key navigation across commit buttons) -->
+        <ol class="history" onkeydown={onHistoryKey}>
           {#each commits as c (c.hash)}
             <li>
-              <span class="subject">{c.subject}</span>
-              <span class="muted small"><span class="file">{c.short}</span> {c.author}, {c.when}</span>
+              <button
+                type="button"
+                class="history-row"
+                class:selected={selectedCommit === c.hash}
+                data-hash={c.hash}
+                tabindex={c.hash === historyTabStop ? 0 : -1}
+                aria-current={selectedCommit === c.hash ? 'true' : undefined}
+                onfocus={() => (focusedCommit = c.hash)}
+                onclick={() => selectCommit(c.hash)}
+              >
+                <span class="subject" title={c.subject}>{c.subject}</span>
+                <span class="muted small"><span class="file">{c.short}</span> {c.author}, {c.when}</span>
+              </button>
             </li>
           {/each}
         </ol>
@@ -829,8 +1333,77 @@
     <Splitter value={sideWidth} min={SIDE_MIN} max={sideMax} label="Resize the changes list" controls="git-side" onresize={(px) => sideSplit.set(px)} onreset={() => sideSplit.reset()} />
   {/if}
 
-  <section class="diff" aria-label="Diff">
-    {#if !selected && keys.size}
+  <section class="diff" aria-label="Diff" bind:this={diffEl}>
+    {#if selectedCommit}
+      {@const headSubject = commitDetail?.subject ?? selectedCommitMeta?.subject ?? 'Commit'}
+      {@const headShort = commitDetail?.short ?? selectedCommitMeta?.short ?? selectedCommit.slice(0, 7)}
+      {@const headAuthor = commitDetail?.author ?? selectedCommitMeta?.author ?? ''}
+      {@const headWhen = selectedCommitMeta?.when ?? commitDetail?.when ?? ''}
+      <div class="diff-head commit-head">
+        <div class="commit-title">
+          <h3 class="commit-subject">{headSubject}</h3>
+          <span class="muted small">
+            <span class="file">{headShort}</span>{#if headAuthor}{' · '}{headAuthor}{/if}{#if headWhen}{', '}{headWhen}{/if}{#if commitDetail}{' · '}{commitDetail.files.length} {commitDetail.files.length === 1 ? 'file' : 'files'}{/if}
+          </span>
+        </div>
+        <button type="button" class="quiet small-btn" aria-label="Close commit diff" onclick={closeCommit}>Close</button>
+      </div>
+      {#if commitLoading && !commitDetail}
+        <p class="muted pad">Loading commit diff…</p>
+      {:else if commitError}
+        <div class="pad">
+          <Notice tone="error">
+            <p>Couldn't load this commit: {commitError}</p>
+            <p><button type="button" class="small-btn" onclick={() => selectedCommit && loadCommitDetail(selectedCommit)}>Try again</button></p>
+          </Notice>
+        </div>
+      {:else if commitDetail}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrollable diff container needs keyboard scrolling) -->
+        <div class="commit-scroll" role="region" aria-label="Commit diff" tabindex="0">
+          {#if commitDetail.body}
+            <p class="commit-body-text">{commitDetail.body}</p>
+          {/if}
+          {#if commitDetail.truncated}
+            <div class="pad-x">
+              <Notice tone="warn"><p>This commit is large, so packraven shows the first 400 KB of changes. Every changed file is still listed below.</p></Notice>
+            </div>
+          {/if}
+          {#if !commitDetail.files.length}
+            <p class="muted pad">This commit changed no files.</p>
+          {:else}
+            {#each commitDetail.files as file (file.path)}
+              {@const code = file.status === '?' ? 'N' : file.status}
+              {@const statusWord = statusNames[file.status] ?? file.status}
+              <article class="commit-file" aria-label="{statusWord}: {file.path}">
+                <header class="commit-file-head">
+                  <span class="badge s{code}" aria-hidden="true" title={statusWord}>{code}</span>
+                  <div class="commit-file-path">
+                    <h4 class="file commit-file-name">
+                      <span class="visually-hidden">{statusWord}: </span>{file.path}
+                    </h4>
+                    {#if file.origPath}
+                      <span class="muted small commit-file-orig">from <span class="file">{file.origPath}</span></span>
+                    {/if}
+                  </div>
+                </header>
+                {#if file.binary}
+                  <p class="muted small commit-file-note">Binary file.</p>
+                {:else if file.omitted}
+                  <p class="muted small commit-file-note">Diff omitted because this commit hit the 400 KB display limit.</p>
+                {:else if !file.patch.trim()}
+                  <p class="muted small commit-file-note">No content changes.</p>
+                {:else}
+                  <DiffView text={file.patch} path={file.path} staged={false} selectable={false} canDiscard={false} inline={true} onapply={async () => false} />
+                  {#if file.truncated}
+                    <p class="muted small commit-file-note">Remaining lines truncated at the 400 KB display limit.</p>
+                  {/if}
+                {/if}
+              </article>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+    {:else if !selected && keys.size}
       {@const total = selectedStaged.length + selectedUnstaged.length}
       <div class="diff-head">
         <span class="selection-count">{total === 1 ? '1 file selected' : `${total} files selected`}</span>
@@ -859,8 +1432,15 @@
       </div>
     {:else if !selected}
       <div class="placeholder">
-        <p>Select a file to see what changed.</p>
-        <p class="small">Shift or {isMac ? '⌘' : 'Ctrl'}+click to select several.</p>
+        {#if hasUncommitted && commits.length}
+          <p>Select a file or commit to see what changed.</p>
+          <p class="small">Shift or {isMac ? '⌘' : 'Ctrl'}+click to select several files.</p>
+        {:else if commits.length}
+          <p>Select a commit to see what changed.</p>
+        {:else}
+          <p>Select a file to see what changed.</p>
+          <p class="small">Shift or {isMac ? '⌘' : 'Ctrl'}+click to select several.</p>
+        {/if}
       </div>
     {:else}
       <div class="diff-head">
@@ -949,6 +1529,107 @@
 
   .head p {
     margin-top: 4px;
+  }
+
+  .branch-link {
+    display: inline;
+    padding: 1px 4px;
+    margin: -1px -2px;
+    font-weight: 600;
+    color: var(--forest);
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-small);
+  }
+
+  .branch-link:hover:not(:disabled) {
+    color: var(--forest-hi);
+    background: var(--control);
+  }
+
+  .merge-panel {
+    display: grid;
+    gap: 10px;
+  }
+
+  .merge-foot {
+    display: flex;
+    justify-content: start;
+    padding-top: 4px;
+    border-top: 1px solid var(--warn-border);
+  }
+
+  .conflict-files {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .conflict-files li {
+    display: grid;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--warn-border);
+    min-width: 0;
+  }
+
+  .conflict-file-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .small-btn {
+    padding: 4px 10px;
+    font-size: var(--step--1);
+  }
+
+  .stash-trigger {
+    min-height: 24px;
+    padding: 2px 0;
+    font-size: var(--step--1);
+  }
+
+  .stash-form {
+    display: grid;
+    gap: 8px;
+    padding: 10px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+  }
+
+  .stash-form-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .stashes {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .stashes li {
+    display: grid;
+    gap: 6px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .stash-meta {
+    display: grid;
+    min-width: 0;
+  }
+
+  .stash-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .work {
@@ -1082,7 +1763,13 @@
 
   .layout-row {
     display: flex;
-    justify-content: end;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .layout-row .modes {
+    margin-left: auto;
   }
 
   .badge {
@@ -1196,8 +1883,125 @@
 
   .history li {
     display: grid;
-    padding: 6px 0;
     border-bottom: 1px solid var(--line);
+  }
+
+  .history-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    min-width: 0;
+    width: 100%;
+    padding: 6px 8px;
+    text-align: left;
+    font-weight: 400;
+    color: var(--text);
+    background: transparent;
+    border-color: transparent;
+    border-radius: 0;
+  }
+
+  .history-row:hover:not(:disabled) {
+    background: var(--highlight);
+  }
+
+  .history-row.selected {
+    background: var(--here);
+  }
+
+  .history-row:focus-visible {
+    outline: 2px solid var(--forest);
+    outline-offset: -2px;
+  }
+
+  .commit-head {
+    align-items: start;
+  }
+
+  .commit-title {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .commit-subject {
+    margin: 0;
+    font-size: var(--step-0);
+    font-weight: 700;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .commit-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 12px;
+    padding: 12px 0;
+    outline: none;
+  }
+
+  .commit-scroll:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--forest);
+  }
+
+  .commit-body-text {
+    padding: 0 14px;
+    white-space: pre-wrap;
+    font-size: var(--step--1);
+    color: var(--muted);
+  }
+
+  .pad-x {
+    padding: 0 12px;
+  }
+
+  .commit-file {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    margin-inline: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    overflow: clip;
+  }
+
+  .commit-file-head {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: flex;
+    align-items: start;
+    gap: 8px;
+    min-width: 0;
+    padding: 7px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .commit-file-path {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .commit-file-name {
+    margin: 0;
+    font-weight: 600;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .commit-file-orig {
+    overflow-wrap: anywhere;
+  }
+
+  .commit-file-note {
+    padding: 8px 12px;
   }
 
   .subject {

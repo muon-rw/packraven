@@ -86,7 +86,7 @@
     <form method="dialog" onsubmit={(e) => { e.preventDefault(); submit() }}>
       <h2 id="untrack-title">Stop tracking ignored files</h2>
       <p id="untrack-body">
-        Your .gitignore leaves {one ? 'this file' : 'these files'} out, but git still tracks {one ? 'it' : 'them'}, because .gitignore has no effect on files
+        Your .gitignore leaves {one ? 'this file' : 'these files'} out, but git is still tracking {one ? 'it' : 'them'}, because .gitignore has no effect on files
         already in the repo.
       </p>
       {#if !one}

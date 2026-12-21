@@ -14,10 +14,12 @@
     staged,
     selectable,
     canDiscard,
+    inline = false,
     onapply,
-  }: { text: string; path: string; staged: boolean; selectable: boolean; canDiscard: boolean; onapply: (action: LineAction, lines: number[]) => Promise<boolean> } = $props()
+  }: { text: string; path: string; staged: boolean; selectable: boolean; canDiscard: boolean; inline?: boolean; onapply: (action: LineAction, lines: number[]) => Promise<boolean> } = $props()
 
   const STATUS_MS = 8000
+  const uid = $props.id()
 
   // Selected lines are raw diff line indices, and the cursor and anchor are positions in rows.
   const picked = new SvelteSet<number>()
@@ -240,7 +242,7 @@
   }
 
   function lineId(pos: number) {
-    return `diff-line-${pos}`
+    return `${uid}-line-${pos}`
   }
 
   function rowLabel(row: DiffRow) {
@@ -294,6 +296,7 @@
   bind:this={body}
   bind:clientWidth={viewWidth}
   class="diff-body"
+  class:inline
   role={selectable ? 'listbox' : 'region'}
   aria-multiselectable={selectable ? 'true' : undefined}
   aria-label="Changes in {path}"
@@ -431,6 +434,17 @@
     line-height: var(--row);
     outline: none;
     container-type: inline-size;
+  }
+
+  .diff-body.inline {
+    flex: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0;
+  }
+
+  .diff-body.inline .line.hunk {
+    background: var(--paper);
   }
 
   .diff-body:focus-visible {
@@ -629,7 +643,7 @@
   }
 
   @container (width < 420px) {
-    .context,
+    .line.hunk .context,
     .wide {
       display: none;
     }

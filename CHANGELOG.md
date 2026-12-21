@@ -2,9 +2,20 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0]
 ### Added
-- Task board
+- **Tasks** view (`Ctrl+6`) for tracking pack TODOs with collaborators:
+- - Drag-and-drop project board with columns, or a grouped list view
+- - Tasks sync over your pack's Git remote without adding commits or files to your branch
+- - **Publish** warns you if tasks targeting the about-to-release version are still open
+- Expanded Git functionality:
+- - Click **Branch** in the sidebar (or the branch name in **Git**) to switch, create, rename, delete, or merge branches
+- - Mod-aware branch merges and inline conflict resolution (open in **Files**, keep yours/theirs, mark resolved, or abort)
+- - Stash and pop changes, or one-click **Stash & switch** prompt if uncommitted changes are preventing a branch switch
+- - Recent commits are now clickable, which shows their diffs
+
+### Changed
+- Moved **Pack settings** to `Ctrl+0`, and `Changes`, `Publish`, and `Releases` to `Ctrl+7` thru `Ctrl+9`
 
 ## [0.8.0] - 2026-12-18
 ### Added

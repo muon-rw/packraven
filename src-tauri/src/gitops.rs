@@ -34,6 +34,8 @@ pub struct Status {
     pub behind: u32,
     pub has_commits: bool,
     pub has_remote: bool,
+    pub merging: bool,
+    pub merge_message: Option<String>,
     pub staged: Vec<FileChange>,
     pub unstaged: Vec<FileChange>,
     pub conflicted: Vec<FileChange>,
@@ -56,6 +58,119 @@ pub struct Diff {
     pub text: String,
     pub binary: bool,
     pub truncated: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitFile {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub status: char,
+    pub patch: String,
+    pub binary: bool,
+    pub truncated: bool,
+    pub omitted: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDetail {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub when: String,
+    pub subject: String,
+    pub body: String,
+    pub files: Vec<CommitFile>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBranch {
+    pub remote: String,
+    pub name: String,
+    pub full: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchList {
+    pub has_git: bool,
+    pub has_commits: bool,
+    pub detached: bool,
+    pub current: Option<String>,
+    pub local: Vec<String>,
+    pub upstreams: HashMap<String, String>,
+    pub remote: Vec<RemoteBranch>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchResult {
+    pub branch: String,
+    pub restored_mods: bool,
+    pub stashed: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBranchResult {
+    pub deleted: bool,
+    pub unmerged: bool,
+    pub remote_deleted: bool,
+    pub remote_warning: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub message: String,
+    pub when: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashApplyResult {
+    pub conflicts: Vec<String>,
+    pub restored_mods: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreview {
+    pub source: String,
+    pub target: String,
+    pub already_up_to_date: bool,
+    pub fast_forward: bool,
+    pub incoming: Option<ModCounts>,
+    pub conflicts: Vec<ModConflict>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeOutcome {
+    UpToDate,
+    FastForward,
+    Merged,
+    Conflicts,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeResult {
+    pub outcome: MergeOutcome,
+    pub conflicted_files: Vec<String>,
+    pub restored_mods: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictChoice {
+    Ours,
+    Theirs,
 }
 
 pub(crate) type IndexStamp = (u64, Option<SystemTime>, Vec<u8>);
@@ -266,6 +381,10 @@ pub fn status(dir: &Path) -> Result<Status> {
     }
 
     status.tracked_ignored = tracked_ignored?;
+    status.merging = is_merging(dir);
+    if status.merging {
+        status.merge_message = read_merge_message(dir);
+    }
     Ok(status)
 }
 
@@ -677,6 +796,99 @@ pub fn recent_commits(dir: &Path, count: usize) -> Vec<Commit> {
         .collect()
 }
 
+fn patch_target_path(section: &str) -> Option<String> {
+    for line in section.lines().take(8) {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+        if let Some(rest) = line.strip_prefix("rename to ") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+        if let Some(rest) = line.strip_prefix("copy to ") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    let header = section.lines().next()?.strip_prefix("diff --git ")?;
+    let (_, rhs) = header.rsplit_once(" b/")?;
+    Some(rhs.trim_matches('"').to_string())
+}
+
+pub fn commit_detail(dir: &Path, hash: &str) -> Result<CommitDetail> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        bail!("Choose a commit first.");
+    }
+    let meta = git::run(dir, &["show", "-s", "--format=%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%b", hash])?;
+    let mut parts = meta.splitn(6, '\x1f');
+    let full_hash = parts.next().unwrap_or(hash).trim().to_string();
+    let short = parts.next().unwrap_or_default().trim().to_string();
+    let author = parts.next().unwrap_or_default().trim().to_string();
+    let when = parts.next().unwrap_or_default().trim().to_string();
+    let subject = parts.next().unwrap_or_default().trim().to_string();
+    let body = parts.next().unwrap_or_default().trim().to_string();
+
+    let status_out = git::run(dir, &["diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "-m", "--first-parent", "--root", "-z", hash])?;
+    let mut records = status_out.split('\0').filter(|s| !s.is_empty());
+    let mut files = Vec::new();
+    while let Some(code) = records.next() {
+        let status = code.chars().next().unwrap_or('M');
+        let (orig_path, path) = if status == 'R' || status == 'C' {
+            let Some(from) = records.next() else { break };
+            let Some(to) = records.next() else { break };
+            (Some(from.to_string()), to.to_string())
+        } else {
+            let Some(p) = records.next() else { break };
+            (None, p.to_string())
+        };
+        files.push(CommitFile { path, orig_path, status, patch: String::new(), binary: false, truncated: false, omitted: false });
+    }
+
+    let raw_patch = git::run(dir, &["diff-tree", "--no-commit-id", "-p", "-M", "-m", "--first-parent", "--root", "--no-color", hash])?;
+    let mut patches_by_path: HashMap<String, String> = HashMap::new();
+    let mut current = String::new();
+    for line in raw_patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            if let Some(target) = patch_target_path(&current) {
+                patches_by_path.insert(target, std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty()
+        && let Some(target) = patch_target_path(&current)
+    {
+        patches_by_path.insert(target, current);
+    }
+
+    let mut remaining = MAX_DIFF_BYTES;
+    let mut any_truncated = false;
+    for file in &mut files {
+        let Some(patch) = patches_by_path.remove(&file.path) else { continue };
+        file.binary = patch.lines().any(|l| l.starts_with("Binary files "));
+        if file.binary {
+            continue;
+        }
+        if remaining == 0 {
+            file.omitted = true;
+            any_truncated = true;
+            continue;
+        }
+        if patch.len() > remaining {
+            file.patch = patch[..patch.floor_char_boundary(remaining)].to_string();
+            file.truncated = true;
+            any_truncated = true;
+            remaining = 0;
+        } else {
+            remaining -= patch.len();
+            file.patch = patch;
+        }
+    }
+
+    Ok(CommitDetail { hash: full_hash, short, author, when, subject, body, files, truncated: any_truncated })
+}
+
 async fn git_logged(dir: &Path, args: &[&str], log: &Log) -> Result<()> {
     log.info(format!("git {}", args.join(" ")));
     let mut command = Command::new(crate::git::program());
@@ -747,9 +959,7 @@ pub async fn pull(dir: &Path, prefer: Option<Prefer>, log: &Log) -> Result<Strin
 
     // We restore the mods ourselves once the merged list is in place, so the post-merge hook must not
     // restore the pulled list first and set your new mods aside.
-    let no_hooks = PathBuf::from(git::run(dir, &["rev-parse", "--absolute-git-dir"])?.trim()).join("modsync").join("no-hooks");
-    std::fs::create_dir_all(&no_hooks)?;
-    let hooks_path = format!("core.hooksPath={}", no_hooks.to_string_lossy());
+    let hooks_path = no_hooks_config(dir)?;
     if let Err(error) = remote::run_logged(dir, &["-c", &hooks_path, "pull", "--ff-only"], log).await {
         if let Some(text) = &mine_text {
             std::fs::write(&lock_path, text)?;
@@ -780,6 +990,416 @@ pub async fn push(dir: &Path, log: &Log) -> Result<String> {
 pub async fn fetch(dir: &Path, log: &Log) -> Result<String> {
     remote::run_logged(dir, &["fetch", "--prune"], log).await?;
     Ok("Fetched".into())
+}
+
+fn no_hooks_config(dir: &Path) -> Result<String> {
+    let no_hooks = PathBuf::from(git::run(dir, &["rev-parse", "--absolute-git-dir"])?.trim()).join("modsync").join("no-hooks");
+    std::fs::create_dir_all(&no_hooks)?;
+    Ok(format!("core.hooksPath={}", no_hooks.to_string_lossy()))
+}
+
+fn is_merging(dir: &Path) -> bool {
+    git::run(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok()
+}
+
+fn read_merge_message(dir: &Path) -> Option<String> {
+    let git_dir = PathBuf::from(git::run(dir, &["rev-parse", "--absolute-git-dir"]).ok()?.trim());
+    let raw = std::fs::read_to_string(git_dir.join("MERGE_MSG")).ok()?;
+    let cleaned: Vec<&str> = raw.lines().filter(|line| !line.starts_with('#')).collect();
+    let message = cleaned.join("\n").trim().to_string();
+    (!message.is_empty()).then_some(message)
+}
+
+fn unmerged_files(dir: &Path) -> Result<Vec<String>> {
+    Ok(git::run(dir, &["diff", "--name-only", "--diff-filter=U", "-z"])?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+pub fn branches(dir: &Path) -> Result<BranchList> {
+    if git::run(dir, &["rev-parse", "--git-dir"]).is_err() {
+        return Ok(BranchList {
+            has_git: false,
+            has_commits: false,
+            detached: false,
+            current: None,
+            local: Vec::new(),
+            upstreams: HashMap::new(),
+            remote: Vec::new(),
+        });
+    }
+    let has_commits = git::run(dir, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok();
+    let current = git::run(dir, &["symbolic-ref", "--short", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let detached = has_commits && current.is_none();
+
+    let mut local = Vec::new();
+    let mut upstreams = HashMap::new();
+    for line in git::run(dir, &["for-each-ref", "--sort=refname", "--sort=-committerdate", "--format=%(refname:short)\t%(upstream:short)", "refs/heads"])?.lines() {
+        let (name, upstream) = line.split_once('\t').unwrap_or((line, ""));
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let upstream = upstream.trim();
+        if !upstream.is_empty() {
+            upstreams.insert(name.to_string(), upstream.to_string());
+        }
+        local.push(name.to_string());
+    }
+    if let Some(ref active) = current
+        && let Some(pos) = local.iter().position(|name| name == active)
+    {
+        let active = local.remove(pos);
+        local.insert(0, active);
+    }
+
+    let local_set: HashSet<&str> = local.iter().map(String::as_str).collect();
+    let remote = git::run(dir, &["for-each-ref", "--sort=refname", "--sort=-committerdate", "--format=%(refname:strip=2)\t%(symref)", "refs/remotes"])?
+        .lines()
+        .filter_map(|line| {
+            let (full, symref) = line.split_once('\t').unwrap_or((line, ""));
+            if !symref.trim().is_empty() {
+                return None;
+            }
+            let (remote, name) = full.trim().split_once('/')?;
+            if name.is_empty() || local_set.contains(name) {
+                return None;
+            }
+            Some(RemoteBranch { remote: remote.to_string(), name: name.to_string(), full: full.trim().to_string() })
+        })
+        .collect();
+
+    Ok(BranchList { has_git: true, has_commits, detached, current, local, upstreams, remote })
+}
+
+fn checkout_error(target: &str, error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}");
+    if text.contains("would be overwritten by checkout") || text.contains("would be overwritten by switch") {
+        return anyhow!("You have uncommitted changes that would be overwritten by switching to {target}. Stash them, or commit or discard them in Git first.");
+    }
+    if text.contains("needs merge") || text.contains("you need to resolve your current index first") {
+        return anyhow!("Resolve your merge conflicts in Git before switching branches.");
+    }
+    error
+}
+
+fn validate_branch_name(dir: &Path, name: &str, allow_existing: Option<&str>) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("Enter a branch name.");
+    }
+    if trimmed == "HEAD" {
+        bail!("HEAD is reserved by git. Choose another name.");
+    }
+    if git::run(dir, &["check-ref-format", "--branch", trimmed]).is_err() {
+        bail!("\"{trimmed}\" isn't a valid git branch name.");
+    }
+    let same_branch = allow_existing.is_some_and(|existing| existing.eq_ignore_ascii_case(trimmed));
+    if !same_branch && git::run(dir, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{trimmed}")]).is_ok() {
+        bail!("A branch named \"{trimmed}\" already exists.");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn create_branch(dir: &Path, name: &str) -> Result<String> {
+    if git::run(dir, &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+        bail!("Make a first commit in Git before creating a branch.");
+    }
+    let branch = validate_branch_name(dir, name, None)?;
+    let hooks = no_hooks_config(dir)?;
+    git::run(dir, &["-c", &hooks, "checkout", "-q", "-b", &branch])?;
+    Ok(branch)
+}
+
+pub fn rename_branch(dir: &Path, old_name: &str, new_name: &str) -> Result<String> {
+    let old_name = old_name.trim();
+    if old_name.is_empty() || git::run(dir, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{old_name}")]).is_err() {
+        bail!("Branch \"{old_name}\" doesn't exist.");
+    }
+    let next = validate_branch_name(dir, new_name, Some(old_name))?;
+    if next == old_name {
+        return Ok(next);
+    }
+    git::run(dir, &["branch", "-m", old_name, &next])?;
+    Ok(next)
+}
+
+pub fn delete_branch(dir: &Path, name: &str, force: bool, delete_remote: bool) -> Result<DeleteBranchResult> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("Choose a branch to delete.");
+    }
+    let current = git::run(dir, &["symbolic-ref", "--short", "HEAD"]).ok().map(|s| s.trim().to_string());
+    if current.as_deref() == Some(name) {
+        bail!("Switch to another branch before deleting {name}.");
+    }
+    let upstream = if delete_remote {
+        git::run(dir, &["rev-parse", "--abbrev-ref", &format!("{name}@{{upstream}}")])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let flag = if force { "-D" } else { "-d" };
+    if let Err(error) = git::run(dir, &["branch", flag, name]) {
+        if !force && format!("{error:#}").contains("not fully merged") {
+            return Ok(DeleteBranchResult { deleted: false, unmerged: true, remote_deleted: false, remote_warning: None });
+        }
+        return Err(error);
+    }
+
+    let mut remote_deleted = false;
+    let mut remote_warning = None;
+    if let Some(upstream_ref) = upstream
+        && let Some((remote_name, remote_branch)) = upstream_ref.split_once('/')
+    {
+        match remote::run(dir, &["push", remote_name, "--delete", remote_branch]) {
+            Ok(_) => remote_deleted = true,
+            Err(error) => remote_warning = Some(format!("Deleted {name} locally, but couldn't delete {upstream_ref} on the remote: {error:#}")),
+        }
+    }
+
+    Ok(DeleteBranchResult { deleted: true, unmerged: false, remote_deleted, remote_warning })
+}
+
+pub async fn switch_branch(dir: &Path, branch: &str, remote: bool, stash: bool, log: &Log) -> Result<SwitchResult> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    let target = branch.trim();
+    if target.is_empty() {
+        bail!("Choose a branch to switch to.");
+    }
+    if is_merging(dir) {
+        bail!("Finish or abort the merge in Git before switching branches.");
+    }
+
+    let old_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
+    let had_dirty_lock = has_lock_changes(dir);
+    let mut stashed = false;
+    if stash && !git::changed_files(dir).is_empty() {
+        let from = git::branch(dir).unwrap_or_else(|| "HEAD".into());
+        let msg = format!("WIP on {from} before switching to {target}");
+        let out = git::run(dir, &["stash", "push", "-u", "-m", &msg])?;
+        stashed = !out.contains("No local changes to save");
+    }
+
+    let hooks = no_hooks_config(dir)?;
+    let args = if remote { vec!["-c", hooks.as_str(), "checkout", "-q", "--track", target] } else { vec!["-c", hooks.as_str(), "checkout", "-q", target] };
+    git::run(dir, &args).map_err(|error| checkout_error(target, error))?;
+    let active = git::run(dir, &["symbolic-ref", "--short", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| target.to_string());
+    let new_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
+    let restored_mods = (old_lock != new_lock || (stashed && had_dirty_lock)) && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.with_context(|| format!("Switched to {active}, but couldn't restore its mods"))?;
+    }
+    Ok(SwitchResult { branch: active, restored_mods, stashed })
+}
+
+pub fn stashes(dir: &Path) -> Vec<StashEntry> {
+    let Ok(out) = git::run(dir, &["stash", "list", "--format=%gd%x1f%gs%x1f%ar%x1e"]) else { return Vec::new() };
+    out.split('\x1e')
+        .filter_map(|record| {
+            let mut fields = record.trim_start_matches('\n').split('\x1f');
+            let reference = fields.next()?.trim();
+            if reference.is_empty() {
+                return None;
+            }
+            let message = fields.next()?.trim().to_string();
+            let when = fields.next()?.trim().to_string();
+            Some(StashEntry { reference: reference.to_string(), message, when })
+        })
+        .collect()
+}
+
+pub async fn stash_push(dir: &Path, message: Option<&str>, log: &Log) -> Result<bool> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    if git::changed_files(dir).is_empty() {
+        bail!("There are no uncommitted changes to stash.");
+    }
+    let dirty_lock = has_lock_changes(dir);
+    let trimmed = message.map(str::trim).filter(|m| !m.is_empty());
+    let out = match trimmed {
+        Some(msg) => git::run(dir, &["stash", "push", "-u", "-m", msg])?,
+        None => {
+            let branch = git::branch(dir).unwrap_or_else(|| "HEAD".into());
+            let fallback = format!("Changes on {branch}");
+            git::run(dir, &["stash", "push", "-u", "-m", &fallback])?
+        }
+    };
+    if out.contains("No local changes to save") {
+        bail!("There are no uncommitted changes to stash.");
+    }
+    let restored_mods = dirty_lock && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.context("Stashed your changes, but couldn't restore mods to HEAD")?;
+    }
+    Ok(restored_mods)
+}
+
+pub async fn stash_apply(dir: &Path, reference: &str, pop: bool, log: &Log) -> Result<StashApplyResult> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    let reference = reference.trim();
+    if reference.is_empty() {
+        bail!("Choose a stash first.");
+    }
+    let before_lock = std::fs::read(dir.join(LOCKFILE)).ok();
+    let action = if pop { "pop" } else { "apply" };
+    // Exit 1 means git applied the stash with merge conflicts rather than failing to find the stash.
+    git::run_accepting(dir, &["stash", action, reference], &[0, 1])?;
+    let conflicts = unmerged_files(dir)?;
+    let lock_changed = std::fs::read(dir.join(LOCKFILE)).ok() != before_lock;
+    let restored_mods = conflicts.is_empty() && lock_changed && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.context("Applied the stash, but couldn't restore its mods")?;
+    }
+    Ok(StashApplyResult { conflicts, restored_mods })
+}
+
+pub fn stash_drop(dir: &Path, reference: &str) -> Result<()> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        bail!("Choose a stash to drop.");
+    }
+    git::run(dir, &["stash", "drop", reference])?;
+    Ok(())
+}
+
+pub fn merge_preview(dir: &Path, source: &str) -> Result<MergePreview> {
+    let source = source.trim();
+    if source.is_empty() {
+        bail!("Choose a branch to merge.");
+    }
+    if is_merging(dir) {
+        bail!("A merge is already in progress. Finish or abort it in Git first.");
+    }
+    if !git::changed_files(dir).is_empty() {
+        bail!("Commit or stash your uncommitted changes before merging {source}.");
+    }
+    let target = git::branch(dir).unwrap_or_else(|| "HEAD".into());
+    if target == source {
+        bail!("Can't merge {source} into itself.");
+    }
+    let head_oid = git::run(dir, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+    let source_oid = git::run(dir, &["rev-parse", "--verify", source])?.trim().to_string();
+    let merge_base = git::run(dir, &["merge-base", "HEAD", source])?.trim().to_string();
+    let already_up_to_date = source_oid == merge_base;
+    let fast_forward = !already_up_to_date && head_oid == merge_base;
+
+    let (incoming, conflicts) = if !already_up_to_date
+        && let (Ok(base), Ok(mine), Ok(theirs)) = (modsync::lock_at(dir, &merge_base), modsync::lock_at(dir, "HEAD"), modsync::lock_at(dir, source))
+    {
+        let incoming = modsync::mod_counts(&base, &theirs);
+        let conflicts = if modsync::mod_counts(&base, &mine).is_empty() {
+            Vec::new()
+        } else {
+            modsync::merge_locks(&base, &mine, &theirs, None).err().unwrap_or_default()
+        };
+        (Some(incoming), conflicts)
+    } else {
+        (None, Vec::new())
+    };
+
+    Ok(MergePreview { source: source.to_string(), target, already_up_to_date, fast_forward, incoming, conflicts })
+}
+
+pub async fn merge_branch(dir: &Path, source: &str, prefer: Option<Prefer>, identity: &Identity, log: &Log) -> Result<MergeResult> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    let preview = merge_preview(dir, source)?;
+    if preview.already_up_to_date {
+        return Ok(MergeResult { outcome: MergeOutcome::UpToDate, conflicted_files: Vec::new(), restored_mods: false });
+    }
+
+    let merge_base = git::run(dir, &["merge-base", "HEAD", &preview.source])?.trim().to_string();
+    let old_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
+
+    let merged_lock = if let (Ok(base), Ok(mine), Ok(theirs)) = (modsync::lock_at(dir, &merge_base), modsync::lock_at(dir, "HEAD"), modsync::lock_at(dir, &preview.source))
+        && !modsync::mod_counts(&base, &mine).is_empty()
+        && !modsync::mod_counts(&base, &theirs).is_empty()
+    {
+        let merged = modsync::merge_locks(&base, &mine, &theirs, prefer)
+            .map_err(|conflicts| anyhow!("Both branches changed {}. Choose whose versions to keep, then merge again.", conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        Some(merged)
+    } else {
+        None
+    };
+
+    let hooks = no_hooks_config(dir)?;
+    let mut args = identity.config_args();
+    args.extend(["-c".into(), hooks, "merge".into(), "--no-edit".into(), preview.source.clone()]);
+    git::run_accepting(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[0, 1])?;
+
+    let mut unmerged = unmerged_files(dir)?;
+    let mut wrote_merged_lock = false;
+    if unmerged.iter().any(|path| path == LOCKFILE)
+        && let Some(mut lock) = merged_lock
+    {
+        modsync::write_lock(dir, &mut lock)?;
+        git::run(dir, &["add", "--", LOCKFILE])?;
+        wrote_merged_lock = true;
+        unmerged = unmerged_files(dir)?;
+    }
+
+    if unmerged.is_empty() && is_merging(dir) {
+        let mut commit_args = identity.config_args();
+        commit_args.extend(["commit".into(), "--no-edit".into()]);
+        git::run(dir, &commit_args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    }
+
+    if is_merging(dir) || !unmerged.is_empty() {
+        return Ok(MergeResult { outcome: MergeOutcome::Conflicts, conflicted_files: unmerged, restored_mods: false });
+    }
+
+    let new_lock = git::run(dir, &["rev-parse", "-q", "--verify", &format!("HEAD:{LOCKFILE}")]).ok();
+    let restored_mods = (old_lock != new_lock || wrote_merged_lock) && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.with_context(|| format!("Merged {}, but couldn't restore its mods", preview.source))?;
+    }
+    let outcome = if preview.fast_forward { MergeOutcome::FastForward } else { MergeOutcome::Merged };
+    Ok(MergeResult { outcome, conflicted_files: Vec::new(), restored_mods })
+}
+
+pub async fn resolve_conflict(dir: &Path, path: &str, choice: ConflictChoice, log: &Log) -> Result<bool> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    let stage_num = match choice {
+        ConflictChoice::Ours => "2",
+        ConflictChoice::Theirs => "3",
+    };
+    let stages = git::run(dir, &["ls-files", "-u", "--", path])?;
+    let has_stage = stages.lines().any(|line| line.split_whitespace().nth(2) == Some(stage_num));
+    if has_stage {
+        let side = match choice {
+            ConflictChoice::Ours => "--ours",
+            ConflictChoice::Theirs => "--theirs",
+        };
+        git::run(dir, &["checkout", side, "--", path])?;
+        git::run(dir, &["add", "--", path])?;
+    } else {
+        // The chosen side deleted the file.
+        git::run(dir, &["rm", "-q", "-f", "--", path])?;
+    }
+    let restored_mods = path == LOCKFILE && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.context("Resolved mods.lock.json, but couldn't restore mods")?;
+    }
+    Ok(restored_mods)
+}
+
+pub async fn abort_merge(dir: &Path, log: &Log) -> Result<bool> {
+    let _guard = modsync::MOD_LIST_GUARD.lock().await;
+    if !is_merging(dir) {
+        bail!("There is no merge in progress to abort.");
+    }
+    let before_lock = std::fs::read(dir.join(LOCKFILE)).ok();
+    let hooks = no_hooks_config(dir)?;
+    git::run(dir, &["-c", &hooks, "merge", "--abort"])?;
+    let restored_mods = std::fs::read(dir.join(LOCKFILE)).ok() != before_lock && dir.join(LOCKFILE).exists();
+    if restored_mods {
+        modsync::restore(dir, log).await.context("Aborted the merge, but couldn't restore mods")?;
+    }
+    Ok(restored_mods)
 }
 
 #[cfg(test)]
@@ -1088,5 +1708,129 @@ mods/*.jar
         assert_eq!(ignore_pattern("saves", true), "/saves/");
         assert_eq!(ignore_pattern("#notes [old]!.txt", false), r"/\#notes \[old]\!.txt");
         assert_eq!(ignore_pattern("trailing ", false), r"/trailing\ ");
+    }
+
+    #[test]
+    fn lists_creates_and_switches_branches() {
+        let root = std::env::temp_dir().join(format!("packraven-branches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        // Non-git folder reports has_git = false.
+        assert!(!branches(&root).unwrap().has_git);
+
+        git(&root, &["init", "-q", "--bare", "origin.git"]);
+        git(&root, &["clone", "-q", "origin.git", "work"]);
+        let work = root.join("work");
+
+        // Unborn repo cannot create a second branch until its first commit.
+        let unborn = branches(&work).unwrap();
+        assert!(unborn.has_git && !unborn.has_commits && !unborn.detached);
+        assert!(create_branch(&work, "dev").is_err());
+
+        std::fs::write(work.join("note.txt"), "base\n").unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "Initial"]);
+        let main_branch = git::branch(&work).unwrap();
+        git(&work, &["push", "-q", "-u", "origin", &main_branch]);
+
+        // Create a remote-only branch via a second clone.
+        git(&root, &["clone", "-q", "origin.git", "other"]);
+        let other = root.join("other");
+        git(&other, &["checkout", "-q", "-b", "remote-only"]);
+        std::fs::write(other.join("remote.txt"), "hi\n").unwrap();
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "-m", "Remote branch"]);
+        git(&other, &["push", "-q", "-u", "origin", "remote-only"]);
+        git(&work, &["fetch", "-q", "--prune"]);
+
+        // Create a local branch and validate rejections.
+        assert!(create_branch(&work, "bad name").is_err());
+        assert!(create_branch(&work, &main_branch).is_err());
+        assert_eq!(create_branch(&work, "feature/test").unwrap(), "feature/test");
+
+        let list = branches(&work).unwrap();
+        assert!(list.has_git && list.has_commits && !list.detached);
+        assert_eq!(list.current.as_deref(), Some("feature/test"));
+        assert_eq!(list.local[0], "feature/test");
+        assert!(list.local.contains(&main_branch));
+        assert_eq!(list.remote.len(), 1);
+        assert_eq!(list.remote[0].name, "remote-only");
+        assert_eq!(list.remote[0].full, "origin/remote-only");
+
+        // Switch to the remote-only branch, creating a local tracking branch.
+        let switched = runtime.block_on(switch_branch(&work, "origin/remote-only", true, false, &Log::console("switch"))).unwrap();
+        assert_eq!(switched.branch, "remote-only");
+        assert!(!switched.restored_mods);
+        assert!(!switched.stashed);
+        assert!(work.join("remote.txt").exists());
+        let after_remote = branches(&work).unwrap();
+        assert_eq!(after_remote.current.as_deref(), Some("remote-only"));
+        assert!(after_remote.remote.is_empty());
+        assert_eq!(after_remote.upstreams.get("remote-only").map(String::as_str), Some("origin/remote-only"));
+
+        // Dirty conflicting change stops checkout cleanly, and stash = true stashes and switches.
+        std::fs::write(work.join("note.txt"), "branch edit\n").unwrap();
+        git(&work, &["commit", "-qam", "Edit note"]);
+        std::fs::write(work.join("note.txt"), "uncommitted\n").unwrap();
+        let conflict = runtime.block_on(switch_branch(&work, &main_branch, false, false, &Log::console("switch"))).unwrap_err();
+        assert!(format!("{conflict:#}").contains("uncommitted changes"), "{conflict:#}");
+
+        let stashed_switch = runtime.block_on(switch_branch(&work, &main_branch, false, true, &Log::console("switch"))).unwrap();
+        assert!(stashed_switch.stashed);
+        assert_eq!(stashed_switch.branch, main_branch);
+        let stash_list = stashes(&work);
+        assert_eq!(stash_list.len(), 1);
+        assert!(stash_list[0].message.contains("WIP on remote-only"));
+        stash_drop(&work, &stash_list[0].reference).unwrap();
+        assert!(stashes(&work).is_empty());
+
+        // Rename and delete branches (including unmerged guard).
+        assert_eq!(rename_branch(&work, "feature/test", "feature/renamed").unwrap(), "feature/renamed");
+        let unmerged = delete_branch(&work, "remote-only", false, false).unwrap();
+        assert!(!unmerged.deleted && unmerged.unmerged);
+        let forced = delete_branch(&work, "remote-only", true, false).unwrap();
+        assert!(forced.deleted && !forced.unmerged);
+
+        // Merge with text conflict, resolve with theirs, and commit; plus abort test.
+        let ident = Identity { name: "Test".into(), email: "test@example.com".into() };
+        runtime.block_on(switch_branch(&work, "feature/renamed", false, false, &Log::console("switch"))).unwrap();
+        std::fs::write(work.join("note.txt"), "feature side\n").unwrap();
+        git(&work, &["commit", "-qam", "Feature edit"]);
+        runtime.block_on(switch_branch(&work, &main_branch, false, false, &Log::console("switch"))).unwrap();
+        std::fs::write(work.join("note.txt"), "main side\n").unwrap();
+        git(&work, &["commit", "-qam", "Main edit"]);
+
+        let merged = runtime.block_on(merge_branch(&work, "feature/renamed", None, &ident, &Log::console("merge"))).unwrap();
+        assert_eq!(merged.outcome, MergeOutcome::Conflicts);
+        assert_eq!(merged.conflicted_files, ["note.txt"]);
+        assert!(status(&work).unwrap().merging);
+        runtime.block_on(abort_merge(&work, &Log::console("abort"))).unwrap();
+        assert!(!status(&work).unwrap().merging);
+
+        let merged_again = runtime.block_on(merge_branch(&work, "feature/renamed", None, &ident, &Log::console("merge"))).unwrap();
+        assert_eq!(merged_again.outcome, MergeOutcome::Conflicts);
+        runtime.block_on(resolve_conflict(&work, "note.txt", ConflictChoice::Theirs, &Log::console("resolve"))).unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "feature side\n");
+        assert!(status(&work).unwrap().conflicted.is_empty());
+        git(&work, &["commit", "--no-edit"]);
+        assert!(!status(&work).unwrap().merging);
+
+        // Commit detail returns changed files and capped patch text.
+        let head = git::run(&work, &["rev-parse", "HEAD"]).unwrap();
+        let detail = commit_detail(&work, head.trim()).unwrap();
+        assert!(!detail.files.is_empty());
+        assert!(!detail.truncated);
+
+        // Stash push & pop roundtrip.
+        std::fs::write(work.join("note.txt"), "stashed edit\n").unwrap();
+        runtime.block_on(stash_push(&work, Some("Quick save"), &Log::console("stash"))).unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "feature side\n");
+        let popped = runtime.block_on(stash_apply(&work, "stash@{0}", true, &Log::console("pop"))).unwrap();
+        assert!(popped.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "stashed edit\n");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

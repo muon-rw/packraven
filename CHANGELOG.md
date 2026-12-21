@@ -6,7 +6,7 @@ We record notable changes to packraven here. The format follows [Keep a Changelo
 ### Fixed
 - Git LFS failing on macOS when `git-lfs` is installed via Homebrew or another package manager outside the default GUI `PATH`
 
-## [0.9.0]
+## [0.9.0] - 2026-12-21
 ### Added
 - **Tasks** view (`Ctrl+6`) for tracking pack TODOs with collaborators:
 - - Drag-and-drop project board with columns, or a grouped list view

@@ -2,6 +2,10 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1]
+### Fixed
+- Git LFS failing on macOS when `git-lfs` is installed via Homebrew or another package manager outside the default GUI `PATH`
+
 ## [0.9.0]
 ### Added
 - **Tasks** view (`Ctrl+6`) for tracking pack TODOs with collaborators:

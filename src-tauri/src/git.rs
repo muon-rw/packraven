@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +27,7 @@ pub fn version() -> Option<String> {
 fn version_of(program: &Path) -> Option<String> {
     let mut command = Command::new(program);
     command.arg("--version");
+    apply_path(&mut command);
     crate::process::hide_window_std(&mut command);
     let output = command.output().ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&output.stdout).trim().trim_start_matches("git version ").to_string())
@@ -39,17 +41,69 @@ fn candidates() -> Vec<PathBuf> {
                 found.push(PathBuf::from(base).join(suffix).join("cmd").join("git.exe"));
             }
         }
+    } else if cfg!(target_os = "macos") {
+        found.push(PathBuf::from("/opt/homebrew/bin/git"));
+        found.push(PathBuf::from("/usr/local/bin/git"));
     }
     found
+}
+
+// macOS GUI apps inherit a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin) that omits Homebrew and
+// other package managers, so git can't find git-lfs or credential helpers unless we append them.
+fn extra_path_dirs() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/local/bin"),
+        PathBuf::from("/nix/var/nix/profiles/default/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".nix-profile/bin"));
+    }
+    dirs
+}
+
+fn augmented_path(current: Option<&OsStr>, extras: &[PathBuf]) -> Option<OsString> {
+    if extras.is_empty() {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = current.map(|path| std::env::split_paths(path).collect()).unwrap_or_default();
+    let mut changed = false;
+    for dir in extras {
+        if !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+fn apply_path(command: &mut Command) {
+    if let Some(path) = augmented_path(std::env::var_os("PATH").as_deref(), &extra_path_dirs()) {
+        command.env("PATH", path);
+    }
 }
 
 // We poll `git status`, which otherwise takes index.lock to refresh the index and can make your
 // own git commands fail with "index.lock: File exists". Required locks still apply.
 pub fn command() -> Command {
     let mut command = Command::new(program());
+    apply_path(&mut command);
     crate::process::hide_window_std(&mut command);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     command
+}
+
+pub fn async_command() -> tokio::process::Command {
+    tokio::process::Command::from(command())
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
@@ -141,5 +195,26 @@ impl Identity {
         let mut args = self.config_args();
         args.extend(["var", "GIT_COMMITTER_IDENT"].map(String::from));
         run(dir, &args.iter().map(String::as_str).collect::<Vec<_>>()).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn augmented_path_appends_only_missing_dirs() {
+        let current = std::env::join_paths([Path::new("/usr/bin"), Path::new("/opt/homebrew/bin")]).unwrap();
+        let extras = vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
+        let updated = augmented_path(Some(&current), &extras).expect("should add /usr/local/bin");
+        let parts: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+        assert_eq!(parts, vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    }
+
+    #[test]
+    fn augmented_path_skips_when_already_present() {
+        let current = std::env::join_paths([Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")]).unwrap();
+        let extras = vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
+        assert_eq!(augmented_path(Some(&current), &extras), None);
     }
 }

@@ -3,7 +3,6 @@ use std::process::Stdio;
 
 use anyhow::Result;
 use tokio::io::BufReader;
-use tokio::process::Command;
 
 use crate::credentials::{self, Credential};
 use crate::git;
@@ -140,12 +139,11 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
 pub async fn run_logged(dir: &Path, args: &[&str], log: &Log) -> Result<()> {
     log.info(format!("git {}", args.join(" ")));
     let auth = RemoteAuth::load_for(dir);
-    let mut command = Command::new(git::program());
+    let mut command = git::async_command();
     command.current_dir(dir).args(auth.config_args()).args(args).env("GIT_TERMINAL_PROMPT", "0").stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some((name, value)) = auth.env() {
         command.env(name, value);
     }
-    crate::process::hide_window(&mut command);
     let mut child = command.spawn()?;
     let stdout = child.stdout.take();
     let stdout_log = log.clone();

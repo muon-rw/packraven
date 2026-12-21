@@ -7,7 +7,6 @@ use std::time::SystemTime;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use tokio::process::Command;
 
 use crate::git::{self, Identity};
 use crate::jobs::Log;
@@ -891,7 +890,7 @@ pub fn commit_detail(dir: &Path, hash: &str) -> Result<CommitDetail> {
 
 async fn git_logged(dir: &Path, args: &[&str], log: &Log) -> Result<()> {
     log.info(format!("git {}", args.join(" ")));
-    let mut command = Command::new(crate::git::program());
+    let mut command = crate::git::async_command();
     command.current_dir(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
     crate::process::run_logged(command, log).await
 }
@@ -1080,10 +1079,17 @@ pub async fn fetch(dir: &Path, log: &Log) -> Result<String> {
     Ok("Fetched".into())
 }
 
+// Point core.hooksPath at a regular file instead of a directory so git skips hooks and git-lfs
+// can't auto-install hooks into it. We avoid /dev/null because git-lfs on Windows treats it as a
+// relative path and creates a dev/null folder in the repo.
 fn no_hooks_config(dir: &Path) -> Result<String> {
-    let no_hooks = PathBuf::from(git::run(dir, &["rev-parse", "--absolute-git-dir"])?.trim()).join("modsync").join("no-hooks");
-    std::fs::create_dir_all(&no_hooks)?;
-    Ok(format!("core.hooksPath={}", no_hooks.to_string_lossy()))
+    let modsync_dir = PathBuf::from(git::run(dir, &["rev-parse", "--absolute-git-dir"])?.trim()).join("modsync");
+    std::fs::create_dir_all(&modsync_dir)?;
+    let disabled = modsync_dir.join("disabled-hooks");
+    if !disabled.is_file() {
+        std::fs::OpenOptions::new().create(true).append(true).open(&disabled)?;
+    }
+    Ok(format!("core.hooksPath={}", disabled.to_string_lossy()))
 }
 
 fn is_merging(dir: &Path) -> bool {
@@ -2011,6 +2017,40 @@ mods/*.jar
         let popped = runtime.block_on(stash_apply(&work, "stash@{0}", true, &Log::console("pop"))).unwrap();
         assert!(popped.conflicts.is_empty());
         assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "stashed edit\n");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_hooks_config_uses_a_regular_file_and_skips_repo_hooks() {
+        let root = std::env::temp_dir().join(format!("packraven-no-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("note.txt"), "initial\n").unwrap();
+        git(&root, &["add", "note.txt"]);
+        git(&root, &["commit", "-q", "-m", "Initial"]);
+        git(&root, &["checkout", "-q", "-b", "other"]);
+
+        let hooks_dir = root.join(".githooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_script = hooks_dir.join("post-checkout");
+        std::fs::write(&hook_script, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(&root, &["config", "core.hooksPath", ".githooks"]);
+
+        let cfg = no_hooks_config(&root).unwrap();
+        let path = Path::new(cfg.strip_prefix("core.hooksPath=").unwrap());
+        assert!(path.is_file(), "expected regular file, got {}", path.display());
+
+        let main = git::run(&root, &["branch", "--list", "main", "master"]).unwrap();
+        let default_branch = main.trim().trim_start_matches("* ").trim();
+        git::run(&root, &["-c", &cfg, "checkout", "-q", default_branch]).unwrap();
+        assert!(path.is_file());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

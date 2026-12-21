@@ -2,7 +2,7 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.9.1]
+## [0.9.1] - 2026-12-21
 ### Fixed
 - Git LFS failing on macOS when `git-lfs` is installed via Homebrew or another package manager outside the default GUI `PATH`
 
@@ -435,7 +435,8 @@ We record notable changes to packraven here. The format follows [Keep a Changelo
 - Mod updates skip jars Minecraft is currently holding open instead of stopping partway
 - Failed downloads will retry up to three times
 
-[Unreleased]: https://github.com/muon-rw/packraven/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/muon-rw/packraven/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/muon-rw/packraven/compare/v0.9.0...v0.9.1
 [0.8.0]: https://github.com/muon-rw/packraven/compare/v0.7.8...v0.8.0
 [0.7.8]: https://github.com/muon-rw/packraven/compare/v0.7.7...v0.7.8
 [0.7.7]: https://github.com/muon-rw/packraven/compare/v0.7.6...v0.7.7

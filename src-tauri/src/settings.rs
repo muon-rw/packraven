@@ -183,6 +183,22 @@ impl Settings {
         self.instance_dir = dir.to_path_buf();
     }
 
+    /// Points an added pack at another folder and keeps the settings you chose for it.
+    pub fn relocate(&mut self, from: &Path, to: &Path) {
+        fn rekey<T>(map: &mut BTreeMap<String, T>, from: &Path, to: &Path) {
+            if let Some(value) = map.remove(&pack_key(from)) {
+                map.entry(pack_key(to)).or_insert(value);
+            }
+        }
+        rekey(&mut self.pack_java, from, to);
+        rekey(&mut self.pack_run_args, from, to);
+        rekey(&mut self.discord_webhooks, from, to);
+        for pack in self.packs.iter_mut().filter(|p| same_dir(p, from)) {
+            *pack = to.to_path_buf();
+        }
+        self.activate(to);
+    }
+
     pub fn remove(&mut self, dir: &Path) {
         self.packs.retain(|p| !same_dir(p, dir));
         if same_dir(&self.instance_dir, dir) {
@@ -221,6 +237,22 @@ mod tests {
         assert_eq!(settings.combined_run_args(Path::new(r"c:\instances\pack\")).client_jvm(), ["-Da=1", "-Da=2"]);
         settings.set_pack_run_args(pack, RunArgs::default());
         assert!(settings.pack_run_args.is_empty());
+    }
+
+    #[test]
+    fn relocating_a_pack_keeps_its_place_and_settings() {
+        let (old, new, other) = (Path::new("/old/Pack"), Path::new("/new/Pack"), Path::new("/old/Other"));
+        let mut settings = Settings { packs: vec![old.into(), other.into()], instance_dir: old.into(), ..Settings::default() };
+        settings.set_pack_java(old, Some("/java".into()));
+        settings.set_webhook(old, "https://example.com/old");
+        settings.set_webhook(other, "https://example.com/other");
+        settings.relocate(old, new);
+        assert_eq!(settings.packs, [new, other]);
+        assert_eq!(settings.instance_dir, new);
+        assert_eq!(settings.pack_java(new), Some(&PathBuf::from("/java")));
+        assert_eq!(settings.webhook(new).as_deref(), Some("https://example.com/old"));
+        assert_eq!(settings.webhook(old), None);
+        assert_eq!(settings.webhook(other).as_deref(), Some("https://example.com/other"));
     }
 
     #[test]

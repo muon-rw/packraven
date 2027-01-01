@@ -247,6 +247,8 @@ export interface Overview {
   releasesMissingServerPack: number
   modListError: string | null
   watchError: string | null
+  // The CurseForge app lists other instances but not this one, so changes made there never reach it.
+  curseforgeUnlisted: boolean
   branch: string | null
   ahead: number
   behind: number
@@ -407,8 +409,11 @@ export interface UpdateCheckerRepo {
   // The folder on github.com.
   page: string
 }
+// usesUpdateTypes: Modpack Changelogs announces every release the same way, whatever its update type.
 // forceCompatible: whether Modpack Update Checker still opens worlds from before an incompatible update.
-export type UpdateCheckerSetup = { kind: 'github'; repo: UpdateCheckerRepo; forceCompatible: boolean } | { kind: 'unsupported'; reason: string; configPath: string }
+export type UpdateCheckerSetup =
+  | { kind: 'github'; modName: string; repo: UpdateCheckerRepo; usesUpdateTypes: boolean; forceCompatible: boolean }
+  | { kind: 'unsupported'; modName: string; reason: string; configPath: string }
 export interface UpdateCheckerEntry {
   updateType: UpdateType
   addedAt?: string
@@ -1029,6 +1034,7 @@ export const api = {
   downloadJava: (major: number) => invoke<JavaInstall>('download_java', { major }),
   cancelJavaDownload: (graalvm: number) => invoke<void>('cancel_java_download', { graalvm }),
   outdatedGraalvms: () => invoke<number[]>('outdated_graalvms'),
+  packIcon: () => invoke<string | null>('pack_icon'),
   getServerIcon: () => invoke<string | null>('get_server_icon'),
   setServerIcon: (image: string) => invoke<string | null>('set_server_icon', { image }),
   useProjectLogoAsServerIcon: () => invoke<string | null>('use_project_logo_as_server_icon'),
@@ -1046,7 +1052,8 @@ export const api = {
   discohookLink: (version: string) => invoke<string>('discohook_link', { version }),
   discohookPreview: (version: string) => invoke<string>('discohook_preview', { version }),
   composeAnnouncement: (version: string) => invoke<ComposedAnnouncement>('compose_announcement', { version }),
-  composeDraftAnnouncement: (version: string, images: string[]) => invoke<ComposedAnnouncement>('compose_draft_announcement', { version, images }),
+  // Pass `notes` to preview release notes you haven't saved yet.
+  composeDraftAnnouncement: (version: string, images: string[], notes: string | null = null) => invoke<ComposedAnnouncement>('compose_draft_announcement', { version, images, notes }),
   checkAnnouncementImages: (images: string[]) => invoke<void>('check_announcement_images', { images }),
   getPendingAnnouncementImages: () => invoke<string[]>('get_pending_announcement_images'),
   setPendingAnnouncementImages: (images: string[]) => invoke<string[]>('set_pending_announcement_images', { images }),
@@ -1149,6 +1156,7 @@ export const api = {
   setupInstance: (dir: string, options: SetupOptions) => invoke<void>('setup_instance', { dir, options }),
   joinPack: (dir: string, remote: string) => invoke<void>('join_pack', { dir, remote }),
   switchPack: (dir: string, killTests: boolean) => invoke<void>('switch_pack', { dir, killTests }),
+  changePackFolder: (dir: string, killTests: boolean) => invoke<void>('change_pack_folder', { dir, killTests }),
   removePack: (dir: string) => invoke<void>('remove_pack', { dir }),
   updateHooks: () => invoke<void>('update_hooks'),
   getSettings: () => invoke<Settings>('get_settings'),
@@ -1163,11 +1171,12 @@ export const api = {
   updateChangelog: (since: string | null = null, through: string | null = null) => invoke<ReleaseNotes[]>('update_changelog', { since, through }),
   dismissUpdateChangelog: () => invoke<void>('dismiss_update_changelog'),
   overview: () => invoke<Overview>('overview'),
+  setCondenseModUpdates: (dir: string, condense: boolean) => invoke<void>('set_condense_mod_updates', { dir, condense }),
   getPackConfig: () => invoke<PackConfig>('get_pack_config'),
   savePackConfig: (config: PackConfig) => invoke<void>('save_pack_config', { config }),
   getNotes: () => invoke<string>('get_notes'),
   saveNotes: (text: string) => invoke<void>('save_notes', { text }),
-  changelogPreview: () => invoke<{ diff: ModDiff; markdown: string }>('changelog_preview'),
+  changelogPreview: () => invoke<{ diff: ModDiff; markdown: string; modChanges: string }>('changelog_preview'),
   setCompareBaseline: (zip: string) => invoke<void>('set_compare_baseline', { zip }),
   clearCompareBaseline: () => invoke<void>('clear_compare_baseline'),
   resyncModList: (fresh: boolean) => invoke<void>('resync_mod_list', { fresh }),

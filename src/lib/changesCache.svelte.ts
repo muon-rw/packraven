@@ -7,5 +7,6 @@ export const changesCache = $state({
   notes: '',
   savedNotes: '',
   diff: null as ModDiff | null,
+  modChanges: '',
   keys: null as { upload: boolean; modrinth: boolean } | null,
 })

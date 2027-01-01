@@ -68,7 +68,7 @@
       onclick={() => (open ? close() : show())}
       onkeydown={(e) => e.key === 'ArrowDown' && (e.preventDefault(), show())}
     >
-      <span class="name">{name}</span>
+      <span class="name" title={name}>{name}</span>
       <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" /></svg>
     </button>
   </h1>
@@ -101,8 +101,9 @@
     display: flex;
     align-items: start;
     justify-content: space-between;
-    gap: 8px;
-    width: 100%;
+    gap: 6px;
+    /* The negative margins only widen the button on the left, so we add the right side here. */
+    width: calc(100% + 12px);
     padding: 4px 6px;
     margin: -4px -6px;
     text-align: left;
@@ -129,7 +130,13 @@
 
   @container (max-width: 200px) {
     h1 {
-      font-size: var(--step-1);
+      font-size: 17px;
+    }
+  }
+
+  @container (max-width: 120px) {
+    h1 {
+      font-size: var(--step-0);
     }
   }
 
@@ -138,14 +145,20 @@
   }
 
   .trigger .name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
     overflow-wrap: anywhere;
   }
 
   svg {
     flex: none;
-    width: 14px;
-    height: 14px;
-    margin-top: 10px;
+    width: 12px;
+    height: 12px;
+    /* Centers the arrow on the name's first line at any size. */
+    margin-top: calc((1.15em - 12px) / 2);
     fill: none;
     stroke: var(--rail-muted);
     stroke-width: 1.6;
@@ -155,7 +168,7 @@
     position: absolute;
     z-index: 10;
     top: calc(100% + 6px);
-    left: -6px;
+    left: calc(-6px - var(--menu-inset, 0px));
     right: -6px;
     display: grid;
     padding: 6px;

@@ -13,12 +13,12 @@
 </script>
 
 <!-- We push headings down two levels so a changelog's own # and ## sit below the page's h2 and h3. -->
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<article class="changelog" aria-label={label} onclick={openLink}>{@html renderMarkdown(markdown, { headingOffset: 2 })}</article>
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+<article class="changelog" aria-label={label} tabindex="0" onclick={openLink}>{@html renderMarkdown(markdown, { headingOffset: 2 })}</article>
 
 <style>
   .changelog {
-    max-height: var(--changelog-max-height, none);
+    max-height: var(--preview-max-height, none);
     overflow: auto;
     padding: 18px 22px;
     background: var(--surface);

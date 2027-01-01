@@ -337,14 +337,22 @@ const modDiff = {
   since: scenario === 'empty' ? null : 'v0.1.0',
   baseline: false,
   added: scenario === 'empty' ? [] : [modChange('Iron\'s Spells', null, null)],
-  updated: scenario === 'empty' ? [] : [modChange('Sodium', 'sodium-neoforge-0.6.13.jar', 'sodium-neoforge-0.6.15.jar'), modChange('Apotheosis', 'Apotheosis-1.21.1-8.1.1.jar', 'Apotheosis-1.21.1-8.1.2.jar')],
+  updated:
+    scenario === 'empty'
+      ? []
+      : [
+          modChange('Sodium', 'sodium-neoforge-0.6.13.jar', 'sodium-neoforge-0.6.15.jar'),
+          modChange('Apotheosis', 'Apotheosis-1.21.1-8.1.1.jar', 'Apotheosis-1.21.1-8.1.2.jar'),
+          // Add `manyupdates` to the URL for a release that updates hundreds of mods.
+          ...Array.from({ length: mockOptions.has('manyupdates') ? 380 : 0 }, (_, i) => modChange(`Example Mod ${i + 1}`, `example-mod-${i + 1}-1.21.1-2.${i}.0.jar`, `example-mod-${i + 1}-1.21.1-2.${i}.1.jar`)),
+        ],
   removed: scenario === 'empty' ? [] : [modChange('Better Clouds', null, null)],
 }
 
 let notes = scenario === 'empty' ? '' : '## Highlights\n\n- New dragon fights in the End\n- Rebalanced early armor tiers\n'
 
 // Mirrors changelog::render in the backend.
-function renderChangelog() {
+function renderChangelog(text = notes) {
   type Change = (typeof modDiff.added)[number]
   const link = (c: Change) => (c.url ? `[${c.name}](${c.url})` : c.name)
   const sections = [
@@ -352,8 +360,8 @@ function renderChangelog() {
     modDiff.updated.length ? `\n### Updated\n${modDiff.updated.map((c) => `- ${link(c)}: ${changedParts(c.from ?? '?', c.to ?? '?').join(' to ')}\n`).join('')}` : '',
     modDiff.removed.length ? `\n### Removed\n${modDiff.removed.map((c) => `- ${link(c)}\n`).join('')}` : '',
   ].join('')
-  if (!sections) return notes.trimEnd()
-  return `${notes.trimEnd()}${notes.trim() ? '\n\n' : ''}## Mod changes\n${sections}`
+  if (!sections) return text.trimEnd()
+  return `${text.trimEnd()}${text.trim() ? '\n\n' : ''}## Mod changes\n${sections}`
 }
 
 const serverSides: { path: string; key: string | null; name: string; url: string | null; side: string; reason: string; override: string; requiredBy: string[] }[] =
@@ -1242,12 +1250,12 @@ let pickedImages = 0
 let pendingAnnouncementImages: string[] = []
 // The ready scenario's changelog is too long with its links, so Publish and Releases show the note about it.
 // Mirrors discord::compose in the backend, without its length limits.
-const composedAnnouncement = (version: string, images: string[]) => {
+const composedAnnouncement = (version: string, images: string[], text = notes) => {
   const { discord } = config
   const fileUrl = `https://www.curseforge.com/minecraft/modpacks/ravens-high-fantasy/files/${7100000 + version.length}`
   const fill = (template: string) => template.replaceAll('{project_name}', pack.name).replaceAll('{name}', pack.name).replaceAll('{version}', version).replaceAll('{file_url}', fileUrl).replaceAll('{project_url}', 'https://www.curseforge.com/minecraft/modpacks/ravens-high-fantasy').trim()
   const linksStripped = scenario === 'ready'
-  let rawMarkdown = renderChangelog().trim()
+  let rawMarkdown = renderChangelog(text).trim()
   if (discord.condense_mod_updates) {
     rawMarkdown = rawMarkdown.replace(/### Updated\n((?:- [^\n]+\n?)+)/, (_, items: string) => {
       const n = items.trim().split('\n').filter(Boolean).length
@@ -1255,7 +1263,9 @@ const composedAnnouncement = (version: string, images: string[]) => {
     }).trimEnd()
   }
   const markdown = rawMarkdown.split('\n').map((line) => line.replace(/^#+ (.*)$/, '**$1**')).join('\n')
-  const changelog = linksStripped ? markdown.replace(/\[([^\[\]\n]+)\]\([^()\s]+\)/g, '$1') : markdown
+  const plain = linksStripped ? markdown.replace(/\[([^\[\]\n]+)\]\([^()\s]+\)/g, '$1') : markdown
+  const truncated = plain.length > 3600
+  const changelog = truncated ? `${plain.slice(0, plain.lastIndexOf('\n', 3600))}\n\n[Read the full changelog on CurseForge](${fileUrl})` : plain
   const description = [fill(discord.header), changelog || 'A new version is out.', fill(discord.footer)].filter(Boolean).join('\n\n')
   const attachments = images.map((path) => ({ path, filename: (path.split(/[\\/]/).pop() ?? path).replace(/[^\w.-]/g, '_') }))
   const role = discord.role_id.trim()
@@ -1286,7 +1296,7 @@ const composedAnnouncement = (version: string, images: string[]) => {
     },
     attachments,
     linksStripped,
-    truncated: false,
+    truncated,
   }
 }
 // The dirty scenario has an update waiting, so screenshots cover the rail's restart button.
@@ -1553,6 +1563,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   list_packs: () => (scenario === 'nopack' ? { active: null, packs: [], instancesRoot: 'C:/Instances' } : { active: activePack, packs: [pack, otherPack], instancesRoot: 'C:/Instances' }),
   switch_pack: (a) => (activePack = String(a.dir)),
+  change_pack_folder: (a) => (activePack = String(a.dir)),
   resync_mod_list: () => null,
   overview: () => {
     if (scenario === 'newerlock') throw "A newer version of packraven wrote this pack's mods.lock.json. Update packraven in App settings, then try again."
@@ -1574,6 +1585,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
       releasesMissingServerPack: releases.filter((r) => r.serverPackMissing).length,
       modListError: null,
       watchError: null,
+      curseforgeUnlisted: mockOptions.has('unlisted') && activePack === pack.dir,
       branch: currentBranch,
       ahead: scenario === 'dirty' && currentBranch === 'master' ? 1 : 0,
       behind: 0,
@@ -1846,7 +1858,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     if (!mod || a.mode === 'auto') return
     Object.assign(mod, a.mode === 'keep' ? { side: 'both', reason: 'Kept on the server', override: 'keep' } : { side: 'client', reason: 'Marked client-only', override: 'client' })
   },
+  set_condense_mod_updates: (a) => void (config.discord.condense_mod_updates = a.condense as boolean),
   save_pack_config: (a) => Object.assign(config, a.config),
+  // Add `noicon` to the URL for a pack whose project has no icon.
+  pack_icon: () => (mockOptions.has('noicon') ? null : activePack === pack.dir ? mockServerIcon() : logo('O', '#694d0b')),
   get_server_icon: () => (serverIcon === 'pending' ? (serverIcon = mockServerIcon()) : serverIcon),
   set_server_icon: () => (serverIcon = mockServerIcon()),
   use_project_logo_as_server_icon: () => (serverIcon = mockServerIcon()),
@@ -1859,7 +1874,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     const args = `@libraries/net/neoforged/neoforge/${fx.loader.replace(/^neoforge-/, '')}`
     return { windows: `${args}/win_args.txt`, unix: `${args}/unix_args.txt` }
   },
-  get_webhook: () => 'https://discord.com/api/webhooks/0000/example',
+  // Add `nowebhook` to the URL for a pack that doesn't post to Discord.
+  get_webhook: () => (mockOptions.has('nowebhook') ? null : 'https://discord.com/api/webhooks/0000/example'),
   git_version: () => '2.56.0.windows.2',
   credentials_status: () => ({ builtInApiKey: true, upload: { source: { kind: 'env', name: 'CURSEFORGE_TOKEN' }, present: true }, modrinth: { source: { kind: 'stored' }, present: scenario !== 'empty' }, github: { source: { kind: 'stored' }, present: true }, keychain: 'Windows Credential Manager' }),
   env_var_names: () => ['APPDATA', 'CF_DOWNLOAD_TOKEN', 'CURSEFORGE_TOKEN', 'PATH'],
@@ -2394,7 +2410,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   save_notes: ({ text }) => {
     notes = String(text ?? '')
   },
-  changelog_preview: () => ({ diff: modDiff, markdown: renderChangelog() }),
+  changelog_preview: () => ({ diff: modDiff, markdown: renderChangelog(), modChanges: renderChangelog('') }),
   publish_preflight: () => {
     const stem = `${pack.name.replace(/[^\w -]/g, '').trim().replace(/ /g, '-')}-{version}`
     const tagTaken = scenario !== 'empty' && !!bcc.version && releases.some((r) => r.version === bcc.version)
@@ -2598,13 +2614,20 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
       },
     )
   },
-  // Add `nompuc` to the URL for a pack without Modpack Update Checker, or `mpucgitlab` for one packraven can't add releases to.
+  // Add `nompuc` to the URL for a pack without Modpack Update Checker, `mpucgitlab` for one packraven can't add releases to,
+  // or `changelogs` for a pack with Modpack Changelogs instead.
   update_checker_setup: () =>
     new URLSearchParams(location.search).has('nompuc')
       ? null
       : new URLSearchParams(location.search).has('mpucgitlab')
-        ? { kind: 'unsupported', reason: "packraven can only add releases to a GitHub repository. Set updateCheckerId in Modpack Update Checker's config to a https://raw.githubusercontent.com/ address to use one.", configPath: 'config/modpack-update-checker/config.json' }
-        : { kind: 'github', repo: { owner: 'muon-rw', name: 'MPUC', branch: 'main', folder: '', page: 'https://github.com/muon-rw/MPUC/tree/main/' }, forceCompatible: true },
+        ? { kind: 'unsupported', modName: 'Modpack Update Checker', reason: "packraven can only add releases to a GitHub repository. Set updateCheckerId in Modpack Update Checker's config to a https://raw.githubusercontent.com/ address to use one.", configPath: 'config/modpack-update-checker/config.json' }
+        : {
+            kind: 'github',
+            modName: mockOptions.has('changelogs') ? 'Modpack Changelogs' : 'Modpack Update Checker',
+            repo: { owner: 'muon-rw', name: 'MPUC', branch: 'main', folder: '', page: 'https://github.com/muon-rw/MPUC/tree/main/' },
+            usesUpdateTypes: !mockOptions.has('changelogs'),
+            forceCompatible: !mockOptions.has('changelogs'),
+          },
   // Add `mpucnotoken` to the URL for a pack whose GitHub token can't write to its update checker repo.
   update_checker_problem: () =>
     new URLSearchParams(location.search).has('mpucnotoken') ? "Your GitHub token can't write to muon-rw/MPUC. Give it Contents: Read and write access to that repository." : null,
@@ -2774,7 +2797,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
   discohook_link: () => 'https://discohook.app/?share=example',
   discohook_preview: () => 'https://discohook.app/?share=example',
   compose_announcement: (a) => composedAnnouncement(a.version as string, releases.find((r) => r.version === a.version)?.announcementImages ?? []),
-  compose_draft_announcement: (a) => composedAnnouncement(a.version as string, a.images as string[]),
+  compose_draft_announcement: (a) => composedAnnouncement(a.version as string, a.images as string[], (a.notes as string | null) ?? undefined),
   check_announcement_images: () => null,
   get_pending_announcement_images: () => pendingAnnouncementImages.slice(),
   set_pending_announcement_images: (a) => {
@@ -2787,7 +2810,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     return (a.images as string[]).slice()
   },
   'plugin:dialog|open': (a) => {
-    const options = a.options as { multiple?: boolean; filters?: { extensions: string[] }[] } | undefined
+    const options = a.options as { directory?: boolean; multiple?: boolean; filters?: { extensions: string[] }[] } | undefined
+    if (options?.directory && mockOptions.has('unlisted')) return otherPack.dir
     const wantsImages = options?.multiple && options.filters?.some((f) => f.extensions.includes('png'))
     return wantsImages ? [`${pack.dir}/screenshots/picked ${++pickedImages}.png`] : null
   },
@@ -2841,6 +2865,13 @@ export function installMock() {
   const w = window as unknown as Record<string, unknown>
   w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} }
   w.__mockEmit = emit
+  // Changes a task the way a collaborator's sync would, without going through this window.
+  w.__mockRemoteTask = (id: string, change: Partial<(typeof mockTasks)[number]> | null) => {
+    const index = mockTasks.findIndex((t) => t.id === id)
+    if (change) Object.assign(mockTasks[index], change)
+    else mockTasks.splice(index, 1)
+    emit('tasks-changed', null)
+  }
   w.__mockDiscordActivity = () => discordActivity
   w.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },

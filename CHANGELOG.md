@@ -2,6 +2,24 @@
 
 We record notable changes to packraven here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and packraven uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2]
+### Added
+- Warn when the open pack's folder isn't connected to any CurseForge instance
+- **Modpack Changelogs** support: packraven adds your releases to its GitHub repository, as it does for Modpack Update Checker
+- Pack icon and a button to open the pack folder in the sidebar
+- Live preview in **Changes** of the Discord post including mod changes
+
+### Changed
+- Opening a card in **Tasks** squeezes columns instead of hiding them. Cards can also open in a larger dialog, which smaller windows use by default
+- **Changes** view now uses the condensed update format
+- Moved the setting that condenses updated mods on Discord from **Pack settings** to **Changes**
+- New packs' `.gitignore` covers the new `.cache/jij/` added by Neoforge
+
+### Fixed
+- Errors disappearing right away when a task couldn't be saved
+- Closing a task writing its old title and notes over a collaborator's newer ones
+- **Mods** list getting squished while a client is open, especially with a low memory warning
+
 ## [0.9.1] - 2026-12-21
 ### Fixed
 - Git LFS failing on macOS when `git-lfs` is installed via Homebrew or another package manager outside the default GUI `PATH`

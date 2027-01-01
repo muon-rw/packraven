@@ -6,6 +6,7 @@ mod changelog;
 mod commands;
 mod credentials;
 mod curseforge;
+mod curseforge_app;
 mod decompile;
 mod defender;
 mod discord;
@@ -251,6 +252,7 @@ pub fn run() {
             commands::overview,
             commands::get_pack_config,
             commands::save_pack_config,
+            commands::set_condense_mod_updates,
             commands::set_version,
             commands::version_problem,
             commands::get_notes,
@@ -315,12 +317,14 @@ pub fn run() {
             pack_commands::setup_instance,
             pack_commands::join_pack,
             pack_commands::switch_pack,
+            pack_commands::change_pack_folder,
             pack_commands::remove_pack,
             pack_commands::update_hooks,
             pack_commands::get_pack_java,
             pack_commands::set_pack_java,
             pack_commands::get_run_args,
             pack_commands::set_run_args,
+            pack_commands::pack_icon,
             pack_commands::get_server_icon,
             pack_commands::set_server_icon,
             pack_commands::use_project_logo_as_server_icon,

@@ -13,12 +13,47 @@ use crate::pack::{Pack, CHANGELOG_ARCHIVE};
 use crate::publish;
 
 pub const CONFIG_PATH: &str = "config/modpack-update-checker/config.json";
-const PROJECT_ID: u64 = 847414;
-const JAR_PREFIX: &str = "modpack-update-checker";
+const CHANGELOGS_CONFIG_PATH: &str = "config/modpackchangelogs-client.toml";
 // MPUC's checker type 2 reads meta.json and versions/<id>/changelog.txt from under updateCheckerId.
 const META_CHECKER: u64 = 2;
 const RAW_HOST: &str = "https://raw.githubusercontent.com/";
 const API: &str = "https://api.github.com";
+
+/// The mods that show players a pack's releases from a repo in MPUC's layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckerMod {
+    UpdateChecker,
+    Changelogs,
+}
+
+impl CheckerMod {
+    fn name(self) -> &'static str {
+        match self {
+            Self::UpdateChecker => "Modpack Update Checker",
+            Self::Changelogs => "Modpack Changelogs",
+        }
+    }
+
+    fn project_id(self) -> u64 {
+        match self {
+            Self::UpdateChecker => 847414,
+            Self::Changelogs => 1868370,
+        }
+    }
+
+    fn jar_prefix(self) -> &'static str {
+        match self {
+            Self::UpdateChecker => "modpack-update-checker",
+            Self::Changelogs => "modpackchangelogs",
+        }
+    }
+
+    fn is_in(self, pack: &Pack) -> bool {
+        pack.lock.files.iter().filter(|e| !e.path.ends_with(".disabled")).any(|e| {
+            e.curseforge_project() == Some(self.project_id()) || e.path.strip_prefix("mods/").is_some_and(|name| name.to_ascii_lowercase().starts_with(self.jar_prefix()))
+        })
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -82,18 +117,25 @@ impl Repo {
     }
 }
 
-/// How the pack has Modpack Update Checker set up, as far as packraven can add releases to it.
+/// How the pack has Modpack Update Checker or Modpack Changelogs set up, as far as packraven can add releases to it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Setup {
     Github {
+        #[serde(rename = "modName")]
+        mod_name: &'static str,
         repo: Repo,
+        /// Modpack Changelogs reads update types but treats them all the same.
+        #[serde(rename = "usesUpdateTypes")]
+        uses_update_types: bool,
         /// Whether MPUC still opens worlds from before an incompatible update, after asking for a backup.
         #[serde(rename = "forceCompatible")]
         force_compatible: bool,
     },
     /// The reason ends with what to change in the config.
     Unsupported {
+        #[serde(rename = "modName")]
+        mod_name: &'static str,
         reason: String,
         #[serde(rename = "configPath")]
         config_path: &'static str,
@@ -134,19 +176,23 @@ fn read_config(dir: &Path) -> Option<Result<MpucConfig>> {
     Some(serde_json::from_str(&text).with_context(|| format!("{CONFIG_PATH} isn't valid JSON")))
 }
 
-fn has_mod(pack: &Pack) -> bool {
-    pack.lock.files.iter().filter(|e| !e.path.ends_with(".disabled")).any(|e| {
-        e.curseforge_project() == Some(PROJECT_ID) || e.path.strip_prefix("mods/").is_some_and(|name| name.to_ascii_lowercase().starts_with(JAR_PREFIX))
-    })
+/// Returns None when the pack uses neither mod.
+pub fn setup(pack: &Pack) -> Option<Setup> {
+    let update_checker = CheckerMod::UpdateChecker.is_in(pack).then(|| update_checker_setup(&pack.dir));
+    if matches!(update_checker, Some(Setup::Github { .. })) {
+        return update_checker;
+    }
+    let changelogs = CheckerMod::Changelogs.is_in(pack).then(|| changelogs_setup(&pack.dir));
+    if matches!(changelogs, Some(Setup::Github { .. })) {
+        return changelogs;
+    }
+    update_checker.or(changelogs)
 }
 
-/// Returns None when the pack doesn't use Modpack Update Checker.
-pub fn setup(pack: &Pack) -> Option<Setup> {
-    if !has_mod(pack) {
-        return None;
-    }
-    let unsupported = |reason: String| Some(Setup::Unsupported { reason, config_path: CONFIG_PATH });
-    let config = match read_config(&pack.dir) {
+fn update_checker_setup(dir: &Path) -> Setup {
+    let mod_name = CheckerMod::UpdateChecker.name();
+    let unsupported = |reason: String| Setup::Unsupported { mod_name, reason, config_path: CONFIG_PATH };
+    let config = match read_config(dir) {
         None => return unsupported("Modpack Update Checker hasn't written its config yet. Start the game once, then set updateCheckerId in its config.".into()),
         Some(Err(error)) => return unsupported(format!("{error:#}. Fix the file so packraven can read it.")),
         Some(Ok(config)) => config,
@@ -158,10 +204,56 @@ pub fn setup(pack: &Pack) -> Option<Setup> {
         ));
     }
     match Repo::parse(config.checker_address()) {
-        Some(repo) => Some(Setup::Github { repo, force_compatible: config.force_modpack_compatible }),
+        Some(repo) => Setup::Github { mod_name, repo, uses_update_types: true, force_compatible: config.force_modpack_compatible },
         None if config.checker_address().is_empty() => unsupported(format!("Modpack Update Checker has no repository to read releases from. Set updateCheckerId in its config to a {RAW_HOST} address.")),
         None => unsupported(format!("packraven can only add releases to a GitHub repository. Set updateCheckerId in Modpack Update Checker's config to a {RAW_HOST} address to use one.")),
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ChangelogsConfig {
+    #[serde(rename = "Pack")]
+    pack: ChangelogsPack,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ChangelogsPack {
+    #[serde(rename = "Repository")]
+    repository: String,
+    #[serde(rename = "Installed Version")]
+    installed_version: String,
+}
+
+fn read_changelogs_config(dir: &Path) -> Option<Result<ChangelogsConfig>> {
+    let text = std::fs::read_to_string(dir.join(CHANGELOGS_CONFIG_PATH)).ok()?;
+    Some(toml::from_str(&text).with_context(|| format!("{CHANGELOGS_CONFIG_PATH} isn't valid TOML")))
+}
+
+fn changelogs_setup(dir: &Path) -> Setup {
+    let mod_name = CheckerMod::Changelogs.name();
+    let unsupported = |reason: String| Setup::Unsupported { mod_name, reason, config_path: CHANGELOGS_CONFIG_PATH };
+    let config = read_changelogs_config(dir);
+    let written = config.is_some();
+    let own_address = match config {
+        Some(Err(error)) => return unsupported(format!("{error:#}. Fix the file so packraven can read it.")),
+        Some(Ok(config)) => config.pack.repository.trim().to_string(),
+        None => String::new(),
+    };
+    let address = if own_address.is_empty() { address_inherited_from_update_checker(dir) } else { own_address };
+    match Repo::parse(&address) {
+        Some(repo) => Setup::Github { mod_name, repo, uses_update_types: false, force_compatible: false },
+        None if address.is_empty() && !written => unsupported("Modpack Changelogs hasn't written its config yet. Start the game once, then set Repository in its config.".into()),
+        None if address.is_empty() => unsupported(format!("Modpack Changelogs has no repository to read changelogs from. Set Repository in its config to a {RAW_HOST} address.")),
+        None => unsupported(format!("packraven can only add releases to a GitHub repository. Set Repository in Modpack Changelogs' config to a {RAW_HOST} address to use one.")),
+    }
+}
+
+// Modpack Changelogs falls back to MPUC's config, but prefers githubRepo where MPUC prefers updateCheckerId.
+fn address_inherited_from_update_checker(dir: &Path) -> String {
+    let Some(Ok(config)) = read_config(dir) else { return String::new() };
+    [config.github_repo, config.update_checker_id].iter().map(|a| a.trim()).find(|a| !a.is_empty()).unwrap_or_default().to_string()
 }
 
 pub fn repo(pack: &Pack) -> Option<Repo> {
@@ -173,18 +265,37 @@ pub fn repo(pack: &Pack) -> Option<Repo> {
 
 static CURRENT_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"("currentVersion"\s*:\s*)"(?:[^"\\]|\\.)*""#).expect("valid regex"));
 
-/// MPUC reads the version from BCC unless you turned that off, in which case we keep its own copy in step.
+static INSTALLED_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)^(\s*"Installed Version"\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^'\n]*')"#).expect("valid regex"));
+
+/// Both mods read the version from BCC unless their own configs override it, in which case we keep those copies in step.
 pub fn sync_current_version(dir: &Path, version: &str) -> Result<()> {
+    sync_update_checker_version(dir, version)?;
+    sync_changelogs_version(dir, version)
+}
+
+fn sync_changelogs_version(dir: &Path, version: &str) -> Result<()> {
+    let Some(Ok(config)) = read_changelogs_config(dir) else { return Ok(()) };
+    if config.pack.installed_version.trim().is_empty() {
+        return Ok(());
+    }
+    replace_version(&dir.join(CHANGELOGS_CONFIG_PATH), &INSTALLED_VERSION, version)
+}
+
+fn sync_update_checker_version(dir: &Path, version: &str) -> Result<()> {
     let Some(Ok(config)) = read_config(dir) else { return Ok(()) };
     if config.advanced.bcc_enabled {
         return Ok(());
     }
-    let path = dir.join(CONFIG_PATH);
-    let text = std::fs::read_to_string(&path)?;
+    replace_version(&dir.join(CONFIG_PATH), &CURRENT_VERSION, version)
+}
+
+fn replace_version(path: &Path, pattern: &Regex, version: &str) -> Result<()> {
+    let text = std::fs::read_to_string(path)?;
     let encoded = serde_json::to_string(version)?;
-    let updated = CURRENT_VERSION.replace(&text, |caps: &regex::Captures| format!("{}{encoded}", &caps[1]));
+    let updated = pattern.replace(&text, |caps: &regex::Captures| format!("{}{encoded}", &caps[1]));
     if updated != text {
-        std::fs::write(&path, updated.as_ref()).with_context(|| format!("writing {CONFIG_PATH}"))?;
+        std::fs::write(path, updated.as_ref()).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
 }
@@ -197,13 +308,30 @@ struct Meta {
     #[serde(default)]
     hotfixes_format: Value,
     #[serde(default)]
-    versions: Vec<MetaVersion>,
+    versions: Vec<MetaEntry>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
 fn schema_version() -> Value {
     json!(1)
+}
+
+// Modpack Changelogs also accepts a version as just its name.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum MetaEntry {
+    Name(String),
+    Version(MetaVersion),
+}
+
+impl MetaEntry {
+    fn id(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::Version(version) => &version.id,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -226,9 +354,10 @@ impl Meta {
 
     // A version you added by hand keeps its date and anything else you gave it, and takes the update type you published with.
     fn add(&mut self, id: &str, released_at: i64, update_type: UpdateType) {
-        match self.versions.iter_mut().find(|v| v.id == id) {
-            Some(existing) => existing.update_type = json!(update_type),
-            None => self.versions.push(MetaVersion { id: id.to_string(), released_at: json!(released_at), update_type: json!(update_type), rest: Map::new() }),
+        match self.versions.iter_mut().find(|v| v.id() == id) {
+            Some(MetaEntry::Version(existing)) => existing.update_type = json!(update_type),
+            Some(MetaEntry::Name(_)) => {}
+            None => self.versions.push(MetaEntry::Version(MetaVersion { id: id.to_string(), released_at: json!(released_at), update_type: json!(update_type), rest: Map::new() })),
         }
         if let Some(latest) = self.rest.get_mut("latestVersion") {
             *latest = json!(id);
@@ -263,7 +392,7 @@ pub async fn access_problem(repo: &Repo, token: &str) -> Result<Option<String>> 
     let branch = github(CLIENT.get(repo.api(&format!("branches/{}", repo.branch))), token).send().await?;
     if branch.status() == StatusCode::NOT_FOUND {
         return Ok(Some(format!(
-            "{full_name} has no {} branch. Fix the updateCheckerId address in {CONFIG_PATH}, or create the branch on GitHub.",
+            "{full_name} has no {} branch. Fix the repository address in the mod's config, or create the branch on GitHub.",
             repo.branch
         )));
     }
@@ -344,7 +473,7 @@ async fn add(pack: &Pack, version: &str, update_type: UpdateType) -> Result<Repo
     let repo = match setup(pack) {
         Some(Setup::Github { repo, .. }) => repo,
         Some(Setup::Unsupported { reason, .. }) => bail!("{reason}"),
-        None => bail!("Modpack Update Checker isn't in the pack anymore."),
+        None => bail!("Neither Modpack Update Checker nor Modpack Changelogs is in the pack anymore."),
     };
     let token = credentials::get(Credential::Github).context("Add a GitHub token in App settings so packraven can add releases to the update checker.")?;
     // The archive is the changelog CurseForge got, which we wrote when you published.
@@ -438,5 +567,64 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(text, "{\n  \"currentVersion\": \"0.2.0\",\n  \"advanced\": {\n    \"bccEnabled\": false\n  }\n}");
+    }
+
+    #[test]
+    fn adds_a_version_after_plain_names() {
+        let mut meta: Meta = serde_json::from_str(r#"{"versions": ["1.0", "1.1"]}"#).unwrap();
+        meta.add("1.1", 7, UpdateType::Minor);
+        meta.add("1.2", 9, UpdateType::Minor);
+        let written = serde_json::to_value(&meta).unwrap();
+        assert_eq!(written["versions"], json!(["1.0", "1.1", {"id": "1.2", "releasedAt": 9, "updateType": "minor"}]));
+    }
+
+    fn changelogs_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("packraven-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(CONFIG_PATH).parent().unwrap()).unwrap();
+        dir
+    }
+
+    fn repo_name(setup: Setup) -> String {
+        match setup {
+            Setup::Github { repo, .. } => repo.name,
+            Setup::Unsupported { reason, .. } => panic!("{reason}"),
+        }
+    }
+
+    #[test]
+    fn modpack_changelogs_falls_back_to_the_update_checker_config() {
+        let dir = changelogs_folder("changelogs-repo");
+        let reason = |dir: &Path| match changelogs_setup(dir) {
+            Setup::Unsupported { reason, .. } => reason,
+            Setup::Github { repo, .. } => panic!("{}", repo.name),
+        };
+        assert!(reason(&dir).contains("hasn't written its config"));
+
+        let config = dir.join(CHANGELOGS_CONFIG_PATH);
+        std::fs::write(&config, "[Pack]\n\tRepository = \"\"\n\t\"Installed Version\" = \"\"\n").unwrap();
+        assert!(reason(&dir).contains("has no repository"));
+
+        let inherited = r#"{"githubRepo": "https://raw.githubusercontent.com/a/old/main/", "updateCheckerId": "https://raw.githubusercontent.com/a/new/main/"}"#;
+        std::fs::write(dir.join(CONFIG_PATH), inherited).unwrap();
+        assert_eq!(repo_name(changelogs_setup(&dir)), "old");
+
+        std::fs::write(&config, "[Pack]\n\tRepository = \"https://raw.githubusercontent.com/a/own/main\"\n").unwrap();
+        assert_eq!(repo_name(changelogs_setup(&dir)), "own");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_modpack_changelogs_version_in_step_only_when_you_set_one() {
+        let dir = changelogs_folder("changelogs-version");
+        let config = dir.join(CHANGELOGS_CONFIG_PATH);
+        let text = |version: &str| format!("#The modpack\n[Pack]\n\tRepository = \"\"\n\t#For example v63\n\t\"Installed Version\" = \"{version}\"\n");
+        std::fs::write(&config, text("")).unwrap();
+        sync_current_version(&dir, "0.2.0").unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text(""));
+        std::fs::write(&config, text("0.1.0")).unwrap();
+        sync_current_version(&dir, "0.2.0").unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text("0.2.0"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

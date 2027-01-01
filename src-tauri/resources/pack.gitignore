@@ -32,6 +32,7 @@ usernamecache.json
 .probe/
 .proberaven/
 .rhino_cache/
+.cache/jij/
 rhino.local.properties
 ds_private_storage.json
 observable_announce

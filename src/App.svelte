@@ -1,5 +1,6 @@
 <script lang="ts">
   import { loaderName } from './lib/loader'
+  import { fileManager } from './lib/platform'
   import Notice from './components/Notice.svelte'
   import { onMount, tick, type Component } from 'svelte'
   import { listen } from '@tauri-apps/api/event'
@@ -33,11 +34,12 @@
   })
   import { dirtyCount, startWatching } from './lib/workspace.svelte'
   import { refreshSelfUpdate, selfUpdate, startSelfUpdates, updateWaiting } from './lib/selfUpdate.svelte'
+  import CurseforgeUnlistedNotice from './components/CurseforgeUnlistedNotice.svelte'
   import DefenderNotice from './components/DefenderNotice.svelte'
   import GitNotice from './components/GitNotice.svelte'
   import IgnoreDialog from './components/IgnoreDialog.svelte'
   import UpdateChangelogDialog from './components/UpdateChangelogDialog.svelte'
-  import { ask, message } from '@tauri-apps/plugin-dialog'
+  import { ask, message, open } from '@tauri-apps/plugin-dialog'
   import PackSwitcher from './components/PackSwitcher.svelte'
   import BranchPicker from './components/BranchPicker.svelte'
   import RavenMark from './components/RavenMark.svelte'
@@ -238,7 +240,36 @@
     return clients > 1 ? 'Both test clients are still running. If you switch packs, packraven kills them.' : 'The test client is still running. If you switch packs, packraven kills it.'
   }
 
-  async function switchPack(dir: string) {
+  // Undefined while we look the icon up, and null for a pack without one.
+  let packIcon = $state<string | null | undefined>(undefined)
+  let iconKey = $derived(overview ? JSON.stringify([packs?.active, overview.projectId, overview.modrinthProjectId]) : null)
+  $effect(() => {
+    if (!iconKey) return
+    let current = true
+    packIcon = undefined
+    api.packIcon().then(
+      (icon) => current && (packIcon = icon),
+      () => current && (packIcon = null),
+    )
+    return () => {
+      current = false
+    }
+  })
+
+  async function openPackFolder() {
+    try {
+      await api.openPackFolder()
+    } catch (error) {
+      await message(errorText(error), { title: "Couldn't open the pack folder", kind: 'error' })
+    }
+  }
+
+  async function changePackFolder() {
+    const dir = await open({ title: "Choose this pack's folder", directory: true, defaultPath: packs?.active ?? undefined })
+    if (typeof dir === 'string') await switchPack(dir, true)
+  }
+
+  async function switchPack(dir: string, relocate = false) {
     const leaving = dir !== packs?.active
     const clients = Number(!!overview?.clientRunning) + Number(!!overview?.secondClientRunning)
     const killTests = leaving && !!(overview?.serverRunning || clients)
@@ -262,7 +293,7 @@
       if (!confirmed) return
     }
     try {
-      await api.switchPack(dir, killTests)
+      await (relocate ? api.changePackFolder : api.switchPack)(dir, killTests)
       // A split you set up is a layout for your work, not for one pack, so we keep it.
       if (!split) show('mods')
       resetHistory()
@@ -270,7 +301,7 @@
       hooksDismissed = false
       await refresh()
     } catch (error) {
-      await message(errorText(error), { title: "Couldn't switch packs", kind: 'error' })
+      await message(errorText(error), { title: relocate ? "Couldn't change the pack's folder" : "Couldn't switch packs", kind: 'error' })
     }
   }
 
@@ -530,6 +561,7 @@
   let navItems = $derived(groups.flatMap((group) => group.items))
 
   function onKey(event: KeyboardEvent) {
+    if (hasOpenModal()) return
     if (event.key === 'F6' && split && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault()
       layout.focused = 1 - layout.focused
@@ -777,11 +809,26 @@
     </div>
 
     <section class="pack" aria-label="Current pack">
-      <div class="identity">
-        <PackSwitcher list={packs} name={overview?.name ?? (packs?.active ? 'Pack unavailable' : 'No pack')} onswitch={switchPack} onadd={() => show('add')} />
+      <div class="identity" class:with-icon={overview && packIcon !== null}>
+        {#if overview && packIcon !== null}
+          <div class="pack-icon">
+            {#if packIcon}<img src={packIcon} alt="" onerror={() => (packIcon = null)} />{/if}
+          </div>
+        {/if}
+        <div class="names">
+          <PackSwitcher list={packs} name={overview?.name ?? (packs?.active ? 'Pack unavailable' : 'No pack')} onswitch={switchPack} onadd={() => show('add')} />
+          {#if overview}
+            <div class="game" title="Minecraft {overview.minecraft} with {loaderName(overview.loader)}"><span class="visually-hidden">Minecraft {overview.minecraft} with </span>{loaderName(overview.loader)}</div>
+          {/if}
+        </div>
         {#if overview}
-          <VersionEditor version={overview.version} lastTag={overview.lastTag} lastVersion={overview.lastVersion} onchange={refresh} />
-          <div class="game">Minecraft {overview.minecraft} with {loaderName(overview.loader)}</div>
+          <div class="release">
+            <div class="version-slot"><VersionEditor version={overview.version} lastTag={overview.lastTag} lastVersion={overview.lastVersion} onchange={refresh} /></div>
+            <button class="open-folder" aria-label="Open the pack folder in {fileManager}" title="Open the pack folder in {fileManager}" onclick={openPackFolder}>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 3.25h4.5l1.5 1.75h6.5v7.75H1.75z" /></svg>
+              <span class="open-label">Open</span>
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -959,6 +1006,7 @@
 {#snippet banners()}
   <GitNotice oninstalled={refresh} />
   {#if view !== 'add'}<DefenderNotice />{/if}
+  {#if overview?.curseforgeUnlisted && packs?.active && view !== 'add'}<CurseforgeUnlistedNotice pack={packs.active} onchangefolder={changePackFolder} />{/if}
   {#if overview && overview.hooks !== 'current' && view !== 'add' && !hooksDismissed}
     <div class="banner">
       <Notice tone="warn">
@@ -1159,6 +1207,84 @@
     gap: 6px;
     min-width: 0;
     padding-inline: 6px;
+  }
+
+  .identity.with-icon {
+    --icon-size: 64px;
+    --icon-gap: 10px;
+    /* The pack menu starts at the name, so we pull it back over the icon to keep its full width. */
+    --menu-inset: calc(var(--icon-size) + var(--icon-gap));
+    grid-template-columns: var(--icon-size) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px var(--icon-gap);
+  }
+
+  .pack-icon {
+    width: var(--icon-size);
+    height: var(--icon-size);
+    overflow: hidden;
+    background: var(--rail-hi);
+    border-radius: var(--radius-control);
+  }
+
+  .names {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .release {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: start;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .version-slot {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* The version field and its key hints need the whole row at the narrowest rail. */
+  .release:has(:global(input)) .open-folder {
+    display: none;
+  }
+
+  .pack-icon img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .open-folder {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    gap: 6px;
+    min-height: 24px;
+    margin: -2px -6px -2px 0;
+    padding: 2px 6px;
+    font-size: var(--step--1);
+    font-weight: 400;
+    color: var(--rail-muted);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .open-folder:hover {
+    color: var(--rail-text);
+    background: var(--rail-hi);
+  }
+
+  .open-folder svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+    stroke-linejoin: round;
   }
 
   .game {
@@ -1691,6 +1817,18 @@
 
     .pack {
       margin-inline: -6px;
+    }
+
+    .identity.with-icon {
+      --icon-size: 56px;
+    }
+
+    .game {
+      display: none;
+    }
+
+    .open-label {
+      display: none;
     }
 
     main {

@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test'
 import { openApp } from './app.ts'
 
 test('Tasks renders 3 default columns, custom columns, priority, freeform tags, archive, and persists view mode across reload', async ({ page }) => {
+  // A fourth column only leaves room for the side panel in a wider window.
+  await page.setViewportSize({ width: 1500, height: 820 })
   await openApp(page, 'tasks', 'dirty')
 
   // Default 3 columns render cleanly without Testing.
@@ -235,4 +237,149 @@ test('Rail shortcuts map Ctrl+6 to Tasks and Ctrl+0 to Pack settings', async ({ 
   await expect(page.getByRole('heading', { level: 2, name: 'Tasks' })).toBeVisible()
   await page.keyboard.press('Control+0')
   await expect(page.getByRole('heading', { level: 2, name: 'Pack settings' })).toBeVisible()
+})
+
+test('an open card leaves every column visible at the default window size', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  await page.getByRole('button', { name: /^Fix dedicated server crash/ }).click()
+  const panel = page.getByRole('complementary', { name: 'Task details' })
+  const panelBox = (await panel.boundingBox())!
+  for (const name of ['To do', 'In progress', 'Done']) {
+    const column = (await page.getByRole('region', { name, exact: true }).boundingBox())!
+    expect(column.x + column.width).toBeLessThanOrEqual(panelBox.x)
+    expect(column.width).toBeGreaterThanOrEqual(170)
+  }
+  await panel.getByRole('button', { name: 'Next task' }).click()
+  await expect(panel.getByRole('textbox', { name: 'Task title' })).toHaveValue(/Rebalance End dragon/)
+})
+
+test('cards open in a dialog when the columns have no room beside them', async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 })
+  await openApp(page, 'tasks', 'dirty')
+  const card = page.locator('[data-board-card]').filter({ hasText: 'Fix dedicated server crash' })
+  await card.click()
+  const dialog = page.getByRole('dialog', { name: 'Task details' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Open tasks beside the board' })).toHaveCount(0)
+
+  // Escape closes the link picker before the card.
+  await dialog.getByRole('button', { name: '+ Link' }).click()
+  await dialog.getByRole('button', { name: 'Cancel' }).focus()
+  await page.keyboard.press('Escape')
+  await expect(dialog.getByRole('button', { name: '+ Link' })).toBeVisible()
+
+  await dialog.getByLabel('Notes').fill('Only happens in caves')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(card).toBeFocused()
+  await card.click()
+  await expect(dialog.getByLabel('Notes')).toHaveValue('Only happens in caves')
+  await page.mouse.click(5, 5)
+  await expect(dialog).toHaveCount(0)
+})
+
+test('the task dialog choice is remembered until you put cards back beside the board', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  const card = page.locator('[data-board-card]').filter({ hasText: 'Fix dedicated server crash' })
+  const panel = page.getByRole('complementary', { name: 'Task details' })
+  const dialog = page.getByRole('dialog', { name: 'Task details' })
+  await card.click()
+  await panel.getByRole('textbox', { name: 'Task title' }).fill('Fix the cave crash')
+  await panel.getByRole('button', { name: 'Open tasks in a dialog' }).click()
+  await expect(dialog.getByRole('textbox', { name: 'Task title' })).toHaveValue('Fix the cave crash')
+  await page.reload()
+  await card.click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: 'Open tasks beside the board' }).click()
+  await expect(panel).toBeVisible()
+  await expect(card).toBeFocused()
+})
+
+test('the title and notes of an open card are never cut off', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  await page.locator('[data-board-card]').first().click()
+  const panel = page.getByRole('complementary', { name: 'Task details' })
+  const title = panel.getByRole('textbox', { name: 'Task title' })
+  const notes = panel.getByLabel('Notes')
+  for (const words of [5, 12, 40, 90]) {
+    await title.fill('Rebalance loot '.repeat(words / 4))
+    await notes.fill('The server stops about a minute after startup. '.repeat(words))
+    for (const field of [title, notes]) expect(await field.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0)
+  }
+  expect(await panel.locator('.insp-body').evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+})
+
+test('an expanded task never opens a dialog from a hidden pane or a resize', async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 })
+  await openApp(page, 'tasks', 'dirty', 'files')
+  await page.keyboard.press('F6')
+  await page.getByRole('button', { name: /^Fix dedicated server crash/ }).click()
+  await page.keyboard.press('F6')
+  await expect(page.getByRole('heading', { level: 2, name: 'Files', exact: true })).toBeVisible()
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+
+  await page.setViewportSize({ width: 820, height: 700 })
+  await openApp(page, 'tasks', 'dirty')
+  await page.getByRole('button', { name: /^Fix dedicated server crash/ }).click()
+  await page.setViewportSize({ width: 960, height: 700 })
+  await expect(page.getByRole('region', { name: 'Task board' })).toBeVisible()
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+})
+
+test('an open card keeps your edits and takes a collaborator\'s changes to the rest', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  const card = page.locator('[data-board-card]').filter({ hasText: 'Fix dedicated server crash' })
+  const id = (await card.getAttribute('data-board-card'))!
+  const remote = (change: object | null) =>
+    page.evaluate(([id, change]) => (window as unknown as { __mockRemoteTask: (id: unknown, change: unknown) => void }).__mockRemoteTask(id, change), [id, change] as const)
+  await card.click()
+  const panel = page.getByRole('complementary', { name: 'Task details' })
+  const title = panel.getByRole('textbox', { name: 'Task title' })
+  const notes = panel.getByLabel('Notes')
+  await notes.fill('My notes')
+  await remote({ title: 'Their title', notes: 'Their notes' })
+  await expect(title).toHaveValue('Their title')
+  await expect(notes).toHaveValue('My notes')
+  await panel.getByRole('button', { name: 'Close task details' }).click()
+  await page.locator(`[data-board-card="${id}"]`).click()
+  await expect(title).toHaveValue('Their title')
+  await expect(notes).toHaveValue('My notes')
+
+  await remote(null)
+  await expect(panel).toHaveCount(0)
+  await expect(page.getByText('A collaborator deleted "Their title"')).toBeVisible()
+})
+
+test('focus stays put when you step to the last card, resize while typing, or click outside', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  await page.locator('[data-board-card]').nth(-2).click()
+  const next = page.getByRole('button', { name: 'Next task' })
+  await next.click()
+  await expect(next).toHaveAttribute('aria-disabled', 'true')
+  await expect(next).toBeFocused()
+
+  await page.getByLabel('Notes').fill('Half a thought')
+  await page.setViewportSize({ width: 960, height: 700 })
+  const dialog = page.getByRole('dialog', { name: 'Task details' })
+  await expect(dialog.getByLabel('Notes')).toBeFocused()
+  await expect(dialog.getByLabel('Notes')).toHaveValue('Half a thought')
+  await page.mouse.click(5, 5)
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('[data-board-card]').last()).toBeFocused()
+})
+
+test('a failed save says so and keeps what you typed', async ({ page }) => {
+  await openApp(page, 'tasks', 'dirty')
+  const card = page.locator('[data-board-card]').first()
+  await card.click()
+  await page.evaluate(() => {
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, ...rest: unknown[]) => Promise<unknown> } }).__TAURI_INTERNALS__
+    const invoke = internals.invoke
+    internals.invoke = (command, ...rest) => (command === 'task_update' ? Promise.reject('disk full') : invoke(command, ...rest))
+  })
+  const notes = page.getByRole('complementary', { name: 'Task details' }).getByLabel('Notes')
+  await notes.fill('Keep me')
+  await notes.blur()
+  await expect(page.getByText('disk full')).toBeVisible()
+  await expect(notes).toHaveValue('Keep me')
 })

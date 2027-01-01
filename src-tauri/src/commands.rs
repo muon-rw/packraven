@@ -127,7 +127,7 @@ impl AppState {
     }
 
     pub(crate) fn curseforge_locks_path(&self) -> PathBuf {
-        self.pack_data().join("curseforge-locks.json")
+        self.pack_data().join(CURSEFORGE_LOCKS)
     }
 
     pub(crate) fn cache_path(&self) -> PathBuf {
@@ -142,6 +142,8 @@ impl AppState {
         pack.version().unwrap_or_else(|| "dev".into())
     }
 }
+
+pub const CURSEFORGE_LOCKS: &str = "curseforge-locks.json";
 
 pub fn pack_data_dir(data_dir: &std::path::Path, instance_dir: &std::path::Path) -> PathBuf {
     let name = instance_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -191,6 +193,7 @@ pub struct Overview {
     releases_missing_server_pack: usize,
     mod_list_error: Option<String>,
     watch_error: Option<String>,
+    curseforge_unlisted: bool,
     branch: Option<String>,
     ahead: u32,
     behind: u32,
@@ -384,6 +387,7 @@ pub fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
         modrinth_error: mod_list.modrinth_error.filter(|_| pack.config.targets_modrinth()),
         mod_list_error: mod_list.error,
         watch_error: state.watch_error.lock().unwrap().clone(),
+        curseforge_unlisted: crate::curseforge_app::is_unlisted(&pack.dir, &crate::curseforge_app::instance_database()),
         branch,
         ahead,
         behind,
@@ -417,6 +421,14 @@ pub fn save_pack_config(state: State<'_, AppState>, config: PackConfig) -> CmdRe
     Ok(())
 }
 
+// We name the pack, because you can switch packs while this is on its way.
+#[tauri::command]
+pub fn set_condense_mod_updates(dir: PathBuf, condense: bool) -> CmdResult<()> {
+    let mut pack = Pack::open(&dir).map_err(err)?;
+    pack.config.discord.condense_mod_updates = condense;
+    pack.save_config().map_err(err)
+}
+
 // Publish commits whatever is on disk after its uploads, so a version changed mid-publish would
 // land in the commit for the old tag.
 #[tauri::command]
@@ -447,6 +459,8 @@ pub fn save_notes(state: State<'_, AppState>, text: String) -> CmdResult<()> {
 pub struct ChangelogPreview {
     diff: ModDiff,
     markdown: String,
+    /// The part we add below your notes, so the editor can preview notes you haven't saved yet.
+    mod_changes: String,
 }
 
 #[tauri::command]
@@ -466,7 +480,8 @@ pub async fn changelog_preview(state: State<'_, AppState>) -> CmdResult<Changelo
         None => changelog::ModDiff::default(),
     };
     let markdown = changelog::render(&changelog::read_notes(&pack), &diff);
-    Ok(ChangelogPreview { diff, markdown })
+    let mod_changes = changelog::render("", &diff);
+    Ok(ChangelogPreview { diff, markdown, mod_changes })
 }
 
 // `fresh` asks CurseForge again about every jar it didn't recognize, which you want when you check

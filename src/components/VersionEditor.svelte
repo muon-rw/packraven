@@ -142,9 +142,7 @@
       <span>{shown ?? 'No version'}</span>
       {#if saving !== null}
         <span class="saving" aria-hidden="true"></span>
-      {:else if shown !== null && !publishing}
-        <svg class="pencil" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z M9 4.5l2.5 2.5" /></svg>
-      {/if}
+            {/if}
       <span class="visually-hidden">{shown === null ? ', set up in Changes' : saving !== null ? ', saving' : publishing ? ', publishing' : `, change the version. ${released}`}</span>
     </button>
     {#if unreleased}<span class="chip change">unreleased</span>{/if}
@@ -170,7 +168,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 4px 8px;
+    gap: 4px 6px;
     min-width: 0;
   }
 
@@ -178,9 +176,9 @@
   input {
     font-family: var(--font-log);
     font-variant-numeric: tabular-nums;
-    font-size: var(--step-2);
+    font-size: var(--step-0);
     font-weight: 400;
-    line-height: 1.1;
+    line-height: 1.3;
     color: var(--rail-strong);
   }
 
@@ -223,22 +221,6 @@
     animation: spin 0.8s linear infinite;
   }
 
-  .pencil {
-    flex: none;
-    width: 14px;
-    height: 14px;
-    fill: none;
-    stroke: var(--rail-muted);
-    stroke-width: 1.4;
-    stroke-linejoin: round;
-    opacity: 0;
-  }
-
-  .version:hover .pencil,
-  .version:focus-visible .pencil {
-    opacity: 1;
-  }
-
   input {
     flex: 1 1 100%;
     width: 100%;
@@ -254,11 +236,13 @@
   }
 
   .chip {
-    font-size: var(--step--2);
+    padding: 1px 6px;
+    font-size: 11px;
+    line-height: 1.3;
   }
 
   .note {
-    margin: 4px 0 0;
+    margin: 7px 0 0;
     font-size: var(--step--1);
     color: var(--rail-muted);
   }
@@ -270,7 +254,7 @@
   .keys {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     white-space: nowrap;
   }
 

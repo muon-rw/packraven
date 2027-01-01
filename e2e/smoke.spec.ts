@@ -461,6 +461,82 @@ test('Run warns when a test can use more memory than is free', async ({ page }) 
   await expect(page.getByLabel('Client memory')).toBeFocused()
 })
 
+test("a pack the CurseForge app doesn't list shows a warning until you dismiss it", async ({ page }) => {
+  const warning = page.getByRole('status').filter({ hasText: "doesn't seem to be connected to any CurseForge instance" })
+  await page.goto('/?view=mods&scenario=ready&unlisted')
+  await warning.getByRole('button', { name: 'Not now' }).click()
+  await expect(warning).toHaveCount(0)
+
+  await page.reload()
+  await warning.getByRole('button', { name: "Don't ask again" }).click()
+  await expect(warning).toHaveCount(0)
+  await page.reload()
+  await expect(page.locator('tbody tr.row').first()).toBeVisible()
+  await expect(warning).toHaveCount(0)
+})
+
+test("changing the pack's folder clears the unconnected folder warning", async ({ page }) => {
+  await page.goto('/?view=mods&scenario=ready&unlisted')
+  const warning = page.getByRole('status').filter({ hasText: "doesn't seem to be connected to any CurseForge instance" })
+  await warning.getByRole('button', { name: 'Update folder' }).click()
+  await expect(warning).toHaveCount(0)
+  await expect(page.locator('tbody tr.row').first()).toBeVisible()
+})
+
+test('an open client and its memory warning leave room for the mod list', async ({ page }) => {
+  await page.goto('/?view=mods&scenario=ready&memory=low')
+  const header = page.locator('.mods .head')
+  const table = page.getByRole('region', { name: 'Installed mods' })
+  await expect(table.locator('tr.row').first()).toBeVisible()
+  const headerBefore = (await header.boundingBox())!.height
+  const tableBefore = (await table.boundingBox())!.height
+
+  await header.getByRole('button', { name: 'Launch client' }).click()
+  await expect(header.getByRole('button', { name: 'Kill client' })).toBeVisible()
+  await expect(header).toContainText('11.4 GB of memory is free')
+  await expect(page.getByRole('button', { name: 'Show the client log' })).toBeVisible()
+  expect((await header.boundingBox())!.height).toBe(headerBefore)
+  expect((await table.boundingBox())!.height).toBeGreaterThan(tableBefore - 80)
+})
+
+test('the sidebar shows the pack icon, and gives its space back to a pack without one', async ({ page }) => {
+  const identity = page.getByRole('region', { name: 'Current pack' }).locator('.identity')
+  await page.goto('/?view=mods&scenario=ready')
+  await expect(identity.locator('.pack-icon img')).toBeVisible()
+  await expect(identity.getByRole('button', { name: /^Open the pack folder in/ })).toBeVisible()
+
+  await page.goto('/?view=mods&scenario=ready&noicon')
+  await expect(identity.getByRole('button', { name: /^Open the pack folder in/ })).toBeVisible()
+  await expect(identity.locator('.pack-icon')).toHaveCount(0)
+})
+
+test('the version and Open share a row, and editing the version takes all of it', async ({ page }) => {
+  const identity = page.getByRole('region', { name: 'Current pack' }).locator('.identity')
+  const open = identity.getByRole('button', { name: /^Open the pack folder in/ })
+  const version = identity.locator('button.version')
+  for (const size of [{ width: 1280, height: 820 }, { width: 960, height: 640 }]) {
+    await page.setViewportSize(size)
+    await page.goto('/?view=mods&scenario=ready')
+    await expect(identity.locator('.pack-icon img')).toBeVisible()
+    const [versionBox, chipBox, openBox] = await Promise.all([version, identity.getByText('unreleased', { exact: true }), open].map(async (l) => (await l.boundingBox())!))
+    expect(Math.abs(versionBox.y - chipBox.y)).toBeLessThan(8)
+    expect(Math.abs(versionBox.y - openBox.y)).toBeLessThan(8)
+    await version.click()
+    await expect(open).toBeHidden()
+    await page.keyboard.press('Escape')
+    await expect(open).toBeVisible()
+  }
+})
+
+test('a pack with Modpack Changelogs publishes without update types', async ({ page }) => {
+  await page.goto('/?view=publish&scenario=ready&changelogs')
+  await expect(page.getByRole('heading', { name: 'Modpack Changelogs' })).toBeVisible()
+  const choice = page.getByLabel(/^In-game changelog for/)
+  await expect(choice.locator('option')).toHaveText(['Add it', "Don't add it"])
+  await choice.selectOption({ label: "Don't add it" })
+  await expect(page.getByText("so players won't be told about it in game")).toBeVisible()
+})
+
 test("starting a test clears the last run's logs", async ({ page }) => {
   await openApp(page, 'test', 'ready')
   await page.evaluate(() => {
@@ -1363,7 +1439,7 @@ test('Releases previews the Discord post of a published release with its images'
   await expect(page.getByText("so we'll post the linked names as plain text")).toBeVisible()
 })
 
-test('Publish jumps to Discord settings and footer, and condenses mod updates when enabled', async ({ page }) => {
+test('Publish jumps to Discord settings and footer, and condenses mod updates when Changes says to', async ({ page }) => {
   await openApp(page, 'publish', 'ready')
   await page.getByRole('button', { name: 'Change Discord settings' }).click()
   await expect(page.getByRole('tab', { name: 'Discord', selected: true })).toBeVisible()
@@ -1374,11 +1450,78 @@ test('Publish jumps to Discord settings and footer, and condenses mod updates wh
   await expect(page.getByRole('tab', { name: 'Discord', selected: true })).toBeVisible()
   await expect(page.getByLabel('Text below the changelog')).toBeFocused()
 
-  await page.getByLabel(/Condense the mod updates list/).check()
+  await page.getByRole('region', { name: 'Discord announcements' }).getByRole('button', { name: 'Changes', exact: true }).click()
+  await page.getByLabel('Only post the count on Discord').check()
   await page.getByRole('button', { name: 'Publish', exact: true }).click()
   await page.getByRole('button', { name: 'Preview the Discord post' }).click()
   const embed = page.getByRole('region', { name: /^Preview of the Discord post for / }).getByRole('article')
   await expect(embed).toContainText(/Updated \d+ mods?/)
+})
+
+test('Changes previews the Discord post and the whole changelog as you type', async ({ page }) => {
+  await openApp(page, 'changes', 'ready')
+  const tabs = page.getByRole('group', { name: 'Preview' })
+  const embed = page.getByRole('region', { name: 'Preview of the Discord post' }).getByRole('article')
+  const editor = page.getByLabel('Release notes')
+  await editor.fill('## Fresh notes')
+  await expect(editor).toBeFocused()
+  await expect(embed).toContainText('Fresh notes')
+  await expect(embed).toContainText('Sodium')
+  await page.getByLabel('Only post the count on Discord').check()
+  await expect(embed).toContainText('Updated 2 mods')
+  await expect(embed).not.toContainText('Sodium')
+  await expect(page.getByRole('region', { name: 'Updated mods' })).toContainText('0.6.13 to 0.6.15')
+
+  await tabs.getByRole('button', { name: 'Changelog' }).click()
+  const changelog = page.getByRole('article', { name: 'Changelog preview' })
+  await expect(changelog).toContainText('Fresh notes')
+  await expect(changelog).toContainText('Sodium: 0.6.13 to 0.6.15')
+  await editor.focus()
+  await page.keyboard.press('ControlOrMeta+Shift+V')
+  await expect(embed).toBeVisible()
+  await expect(editor).toBeFocused()
+})
+
+test('Changes keeps the preview in view beside a long list of updates', async ({ page }) => {
+  await page.goto('/?view=changes&scenario=ready&manyupdates')
+  await expect(page.getByText('cut it short')).toBeVisible()
+  const post = page.getByRole('region', { name: 'Preview of the Discord post' })
+  await page.getByRole('listitem').filter({ hasText: 'Example Mod 300' }).first().scrollIntoViewIfNeeded()
+  await expect(post).toBeInViewport({ ratio: 0.9 })
+})
+
+test('Changes puts mod changes below the notes until three columns fit', async ({ page }) => {
+  await page.goto('/?view=changes&scenario=ready')
+  const box = async (name: string) => (await page.locator(`.view-changes .column.${name}`).boundingBox())!
+  for (const width of [960, 1280]) {
+    await page.setViewportSize({ width, height: 820 })
+    const [notes, changes, preview] = [await box('notes'), await box('changes'), await box('preview')]
+    expect(changes.x).toBe(notes.x)
+    expect(changes.y - (notes.y + notes.height)).toBeLessThan(40)
+    expect(preview.y).toBe(notes.y)
+  }
+  await page.setViewportSize({ width: 1600, height: 900 })
+  expect((await box('changes')).y).toBe((await box('notes')).y)
+  expect((await box('preview')).x).toBeGreaterThan((await box('changes')).x)
+})
+
+test('a pack without a webhook previews its changelog first', async ({ page }) => {
+  await page.goto('/?view=changes&scenario=ready&nowebhook')
+  await expect(page.getByRole('article', { name: 'Changelog preview' })).toBeVisible()
+  await expect(page.getByLabel('Only post the count on Discord')).toHaveCount(0)
+  await page.getByRole('group', { name: 'Preview' }).getByRole('button', { name: 'Discord' }).click()
+  await expect(page.getByLabel('Only post the count on Discord')).toBeVisible()
+  await page.getByRole('button', { name: 'Set up a webhook' }).click()
+  await expect(page.getByRole('heading', { name: 'Discord announcements' })).toBeFocused()
+})
+
+test('Pack settings leads to the Discord count setting, even with nothing updated', async ({ page }) => {
+  for (const scenario of ['ready', 'empty'] as const) {
+    await openApp(page, 'pack', scenario)
+    await page.getByRole('tab', { name: 'Discord' }).click()
+    await page.getByRole('region', { name: 'Discord announcements' }).getByRole('button', { name: 'Changes', exact: true }).click()
+    await expect(page.getByLabel('Only post the count on Discord')).toBeFocused()
+  }
 })
 
 test('Releases can abort a release and clear its tag', async ({ page }) => {

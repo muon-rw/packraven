@@ -23,8 +23,7 @@ impl CurseForgeApp {
         if agent_running() {
             return Self::Running;
         }
-        let database = dirs::config_dir().unwrap_or_default().join("CurseForge").join("agent").join("GameInstances").join("MinecraftGameInstance.json");
-        Self::Closed { database }
+        Self::Closed { database: crate::curseforge_app::instance_database() }
     }
 }
 

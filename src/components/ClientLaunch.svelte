@@ -47,7 +47,7 @@
   }
 </script>
 
-<div class="launch">
+<div class="buttons">
   <!-- Kill appears beside Launch rather than in its place, so a second click on Launch can't kill the client. -->
   <Tip tip={whyNoLaunch}>
     {#snippet children(why)}
@@ -67,21 +67,21 @@
     <button class="danger" title="End the client process at once" onclick={() => act(() => api.killProcess('client'))}>Kill client</button>
   {/if}
   <span class="visually-hidden" role="status">{launching ? 'Launching the client' : running ? 'The client is running' : ''}</span>
-  {#if failure}
-    <p class="failed" role="alert">
-      <span class="message" title={failure}>Couldn't launch the client: {failure}</span>
-      <button class="link" onclick={() => (nav.view = 'test')}>See the log in Run</button>
-    </p>
-  {:else if lowMemory}
-    <p class="low-memory" role="status">
-      <span class="message">{lowMemory}</span>
-      <button class="link" onclick={() => (nav.view = 'test')}>See Run</button>
-    </p>
-  {/if}
 </div>
+{#if failure}
+  <p class="failed" role="alert">
+    <span class="message" title={failure}>Couldn't launch the client: {failure}</span>
+    <button class="link" onclick={() => (nav.view = 'test')}>See the log in Run</button>
+  </p>
+{:else if lowMemory}
+  <p class="low-memory" role="status">
+    <span class="message">{lowMemory}</span>
+    <button class="link" onclick={() => (nav.view = 'test')}>See Run</button>
+  </p>
+{/if}
 
 <style>
-  .launch {
+  .buttons {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -89,13 +89,21 @@
     gap: 4px 8px;
   }
 
-  .launch button {
+  button {
     white-space: nowrap;
   }
 
+  /* The message takes a line of its own below all of the header's buttons. With no width of its own
+     it can't widen the header's actions, which would push them below the title and squeeze the mod list. */
   .failed,
   .low-memory {
-    flex-basis: 100%;
+    order: 1;
+    width: 0;
+    min-width: 100%;
+    display: flex;
+    align-items: baseline;
+    justify-content: end;
+    gap: 8px;
     text-align: right;
     font-size: var(--step--1);
   }
@@ -115,7 +123,5 @@
     -webkit-line-clamp: 2;
     line-clamp: 2;
     overflow: hidden;
-    max-width: 48ch;
-    margin-left: auto;
   }
 </style>

@@ -71,6 +71,12 @@
   const LAYOUT_KEY = 'packraven.tasksLayout'
   const GROUP_BY_KEY = 'packraven.tasksGroupBy'
   const SHOW_ARCHIVED_KEY = 'packraven.tasksShowArchived'
+  const DIALOG_KEY = 'packraven.tasksOpenInDialog'
+  const WORKSPACE_GAP = 16
+  const COLUMN_GAP = 12
+  // Narrower than this, card titles wrap to a word or two per line.
+  const DOCKED_COLUMN_MIN = 170
+  const DOCKED_LIST_MIN = 480
   const SYNC_POLL_MS = 45_000
   const COMPACT_WIDTH = 640
   const CARD_DRAG_THRESHOLD = 5
@@ -106,7 +112,16 @@
     }
   }
 
+  function storedPrefersDialog(): boolean {
+    try {
+      return localStorage.getItem(DIALOG_KEY) === '1'
+    } catch {
+      return false
+    }
+  }
+
   let board = $state<TaskBoard | null>(tasksCache.board)
+  let prefersDialog = $state(storedPrefersDialog())
   let layoutMode = $state<LayoutMode>(storedLayout())
   let groupBy = $state<GroupBy>(storedGroupBy())
   let showArchived = $state<boolean>(storedShowArchived())
@@ -162,6 +177,8 @@
   let draftTitle = $state('')
   let draftNotes = $state('')
   let draftTarget = $state('')
+  // The task's own text when we filled in the drafts, which tells your edits apart from a collaborator's.
+  let draftBase = { title: '', notes: '', target: '' }
   let targetFocused = false
   let newTagText = $state('')
   let newSubtaskText = $state('')
@@ -285,9 +302,7 @@
       return true
     }
     if (inspectorOpen) {
-      commitInspectorDrafts()
-      inspectorOpen = false
-      restoreFocus()
+      closeTask()
       return true
     }
     if (compactFiltersOpen) {
@@ -322,21 +337,25 @@
     if (tasksCache.pack === pack) tasksCache.board = next
     loading = false
     if (selectedId && !next.tasks.some((t) => t.id === selectedId)) {
+      if (inspectorOpen && draftTaskId === selectedId) {
+        const edited = draftTitle !== draftBase.title || draftNotes !== draftBase.notes
+        error = `A collaborator deleted "${draftBase.title}", so packraven closed it.${edited ? " Your unsaved changes to it weren't kept." : ''}`
+      }
       selectedId = null
       inspectorOpen = false
       compactEditOpen = false
     }
   }
 
-  async function loadLocal() {
+  async function loadLocal(keepError = false) {
     if (inFlightMutations > 0) return
     const seqAtStart = mutationSeq
     try {
       const next = await api.tasksLoad()
       if (!mounted || tasksCache.pack !== pack) return
       if (inFlightMutations > 0 || seqAtStart !== mutationSeq) return
+      if (!keepError) error = null
       applyBoard(next)
-      error = null
     } catch (e) {
       if (mounted && tasksCache.pack === pack) {
         loading = false
@@ -425,7 +444,8 @@
         inFlightMutations--
         if (tasksCache.pack === pack) {
           error = errorText(e)
-          if (inFlightMutations === 0) void loadLocal()
+          // This puts back what the failed save had already changed on screen, and the error has to outlive it.
+          if (inFlightMutations === 0) void loadLocal(true)
         }
       }
     })
@@ -491,6 +511,80 @@
   let tasks = $derived(board?.tasks ?? [])
   let selectedTask = $derived(selectedId ? tasks.find((t) => t.id === selectedId) ?? null : null)
 
+  // Matches the panel's width in .workspace.
+  let panelWidth = $derived(Math.min(380, Math.max(300, workWidth * 0.34)))
+  let panelFits = $derived(
+    workWidth - panelWidth - WORKSPACE_GAP >=
+      (effectiveMode === 'board' ? columns.length * DOCKED_COLUMN_MIN + (columns.length - 1) * COLUMN_GAP : DOCKED_LIST_MIN),
+  )
+  // A hidden pane measures 0 wide, and a dialog opened from one would block the app without showing.
+  let taskOpen = $derived(inspectorOpen && !!selectedTask && workWidth > 0 && !compact)
+  let inDialog = $derived(taskOpen && (prefersDialog || !panelFits))
+  let docked = $derived(taskOpen && !inDialog)
+
+  // A card expanded in the compact list would otherwise turn into a dialog when you widen the window.
+  let wasCompact = false
+  $effect.pre(() => {
+    if (workWidth === 0) return
+    if (wasCompact && !compact && !compactEditOpen && (prefersDialog || !panelFits)) inspectorOpen = false
+    wasCompact = compact
+  })
+
+  // Resizing can swap the panel and the dialog while you type, so we put the cursor back in the new copy of the field.
+  let lastShell: 'panel' | 'dialog' | null = null
+  $effect.pre(() => {
+    const shell = docked ? 'panel' : inDialog ? 'dialog' : null
+    const field = document.activeElement
+    if (shell && lastShell && shell !== lastShell && (field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) && field.closest('.inspector, .task-dialog')) {
+      const selector = field.id ? `#${field.id}` : `[aria-label="${field.getAttribute('aria-label')}"]`
+      const { selectionStart, selectionEnd } = field
+      tick().then(() => {
+        const next = document.querySelector<HTMLTextAreaElement | HTMLInputElement>(`:is(.inspector, .task-dialog) ${selector}`)
+        next?.focus()
+        if (selectionStart !== null) next?.setSelectionRange(selectionStart, selectionEnd)
+      })
+    }
+    lastShell = shell
+  })
+
+  function closeTask() {
+    commitInspectorDrafts()
+    inspectorOpen = false
+    restoreFocus()
+  }
+
+  function setPrefersDialog(next: boolean) {
+    commitInspectorDrafts()
+    prefersDialog = next
+    try {
+      localStorage.setItem(DIALOG_KEY, next ? '1' : '0')
+    } catch {}
+    if (!next) restoreFocus()
+  }
+
+  function showAsModal(dialog: HTMLDialogElement) {
+    dialog.showModal()
+    dialog.focus()
+  }
+
+  // Dragging a text selection out of the dialog ends with a click on the backdrop, so the press has to start there too.
+  let pressedBackdrop = false
+
+  function onDialogClick(event: MouseEvent) {
+    if (pressedBackdrop && event.target === event.currentTarget) closeTask()
+    pressedBackdrop = false
+  }
+
+  function onDialogCancel(event: Event) {
+    event.preventDefault()
+    if (linkAddOpen) {
+      linkAddOpen = false
+      restoreFocus(linkTriggerEl)
+      return
+    }
+    closeTask()
+  }
+
   // Keep draft text synchronized when selecting a different task without clobbering active typing.
   $effect(() => {
     const t = selectedTask
@@ -498,20 +592,35 @@
       draftTaskId = null
       return
     }
+    const current = { title: t.title, notes: t.notes, target: t.targetVersion ?? '' }
     if (draftTaskId !== t.id) {
       draftTaskId = t.id
-      draftTitle = t.title
-      draftNotes = t.notes
-      draftTarget = t.targetVersion ?? ''
+      draftTitle = current.title
+      draftNotes = current.notes
+      draftTarget = current.target
+      draftBase = current
       changelogToast = null
       savedToast = null
       linkAddOpen = false
       newSubtaskText = ''
       newTagText = ''
-    } else if (!targetFocused) {
-      draftTarget = t.targetVersion ?? ''
+    } else {
+      untrack(() => followTask(current))
     }
   })
+
+  // Shows a collaborator's change in the fields you haven't edited. While a save is on its way the task
+  // only looks saved, so we wait for it before we stop treating your text as an edit.
+  function followTask(current: typeof draftBase) {
+    const settled = inFlightMutations === 0
+    if (draftTitle === draftBase.title) draftTitle = draftBase.title = current.title
+    else if (settled && draftTitle.trim() === current.title) draftBase.title = current.title
+    if (draftNotes === draftBase.notes) draftNotes = draftBase.notes = current.notes
+    else if (settled && draftNotes === current.notes) draftBase.notes = current.notes
+    if (targetFocused) return
+    if (draftTarget === draftBase.target) draftTarget = draftBase.target = current.target
+    else if (settled && normalizeVersion(draftTarget) === normalizeVersion(current.target)) draftTarget = draftBase.target = current.target
+  }
 
   let activeVersionTarget = $derived(versionFilter ?? currentVersion)
   let archivedCount = $derived(tasks.filter((t) => t.archived).length)
@@ -677,6 +786,24 @@
     return groups
   })
 
+  let shownOrder = $derived(effectiveMode === 'board' ? columns.flatMap((col) => tasksByColumn.get(col.id) ?? []) : listGroups.flatMap((group) => group.items))
+  let shownIndex = $derived(shownOrder.findIndex((t) => t.id === selectedId))
+
+  function stepTask(by: 1 | -1) {
+    const next = shownIndex < 0 ? undefined : shownOrder[shownIndex + by]
+    if (!next) return
+    selectTask(next)
+    revealTask(next.id)
+  }
+
+  function revealTask(id: string, focus = false) {
+    tick().then(() => {
+      const shown = document.querySelector<HTMLElement>(`[data-board-card="${id}"], [data-list-task="${id}"]`)
+      shown?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (focus) shown?.focus({ preventScroll: true })
+    })
+  }
+
   function openQuickAdd(status?: string) {
     quickAddStatus = status && columnIdSet.has(status) ? status : firstOpenCol
     quickTarget = filter === 'version' && activeVersionTarget ? activeVersionTarget : currentVersion ?? ''
@@ -708,7 +835,9 @@
       quickTitle = ''
       quickAddOpen = false
       selectedId = created.task.id
-      if (!compact) inspectorOpen = true
+      // A dialog would cover the board right after you add a task, so we only open the panel by itself.
+      if (!compact && !prefersDialog && panelFits) inspectorOpen = true
+      else revealTask(created.task.id, true)
       announce(`Added task ${created.task.title}`)
       if (created.board.sync.hasRemote) void sync(true)
     } catch (e) {
@@ -785,12 +914,12 @@
     const cleanTitle = draftTitle.trim()
     if (!cleanTitle) {
       draftTitle = t.title
-    } else if (cleanTitle !== t.title) {
+    } else if (cleanTitle !== draftBase.title && cleanTitle !== t.title) {
       patch.title = cleanTitle
     }
-    if (draftNotes !== t.notes) patch.notes = draftNotes
+    if (draftNotes !== draftBase.notes && draftNotes !== t.notes) patch.notes = draftNotes
     const cleanTarget = normalizeVersion(draftTarget)
-    if (cleanTarget !== normalizeVersion(t.targetVersion)) patch.targetVersion = cleanTarget
+    if (cleanTarget !== normalizeVersion(draftBase.target) && cleanTarget !== normalizeVersion(t.targetVersion)) patch.targetVersion = cleanTarget
     if (Object.keys(patch).length) {
       void patchTask(t.id, patch, 'Saved')
     } else if (announceSave) {
@@ -848,6 +977,7 @@
   }
 
   function openLink(link: TaskLink) {
+    if (inDialog) closeTask()
     if (link.kind === 'file') {
       onfiles(link.target)
     } else {
@@ -1347,7 +1477,7 @@
       commitInspectorDrafts(true)
       return
     }
-    if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'n') {
+    if (!typing && !inDialog && !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'n') {
       event.preventDefault()
       openQuickAdd()
     }
@@ -1730,7 +1860,7 @@
         </div>
       </div>
     {:else if !loading}
-      <div class="workspace" class:no-inspector={!inspectorOpen || !selectedTask || compact}>
+      <div class="workspace" class:docked style:--panel-width="{panelWidth}px">
         {#if effectiveMode === 'board'}
           <div class="board" class:is-dragging={!!cardGhost} bind:this={boardEl} role="region" aria-label="Task board">
             {#each columns as col (col.id)}
@@ -2050,29 +2180,9 @@
           </div>
         {/if}
 
-        {#if inspectorOpen && selectedTask && !compact}
+        {#if docked && selectedTask}
           <aside class="inspector" aria-label="Task details">
-            <div class="insp-head">
-              <div class="insp-head-meta">
-                <span class="insp-id">
-                  {selectedTask.code}{#if selectedTask.archived}{' · archived'}{/if}
-                </span>
-                <span class="saved-state" role="status">{savedToast ?? ''}</span>
-              </div>
-              <button
-                type="button"
-                class="icon-btn"
-                aria-label="Close task details"
-                title="Close details (Esc)"
-                onclick={() => {
-                  commitInspectorDrafts()
-                  inspectorOpen = false
-                  restoreFocus()
-                }}
-              >
-                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
-              </button>
-            </div>
+            {@render taskHead(selectedTask)}
             {@render inspectorContent(selectedTask)}
           </aside>
         {/if}
@@ -2081,262 +2191,354 @@
   {/if}
 </div>
 
+{#if inDialog && selectedTask}
+  {@const task = selectedTask}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events (Escape and the close button do the same by keyboard) -->
+  <dialog
+    class="task-dialog"
+    aria-label="Task details"
+    tabindex="-1"
+    use:showAsModal
+    oncancel={onDialogCancel}
+    onpointerdown={(e) => (pressedBackdrop = e.button === 0 && e.target === e.currentTarget)}
+    onclick={onDialogClick}
+  >
+    <div class="dialog-shell">
+      {@render taskHead(task)}
+      {#if error}<p class="failed dialog-error" role="alert">{error}</p>{/if}
+      <div class="insp-body wide">
+        <div class="dialog-main">
+          {@render taskTitle()}
+          {@render taskNotes()}
+          {@render taskChecklist(task)}
+          {@render taskLinks(task)}
+        </div>
+        <div class="dialog-side">
+          {@render taskFields(task)}
+          {@render taskTags(task)}
+        </div>
+      </div>
+      {@render taskFoot(task)}
+    </div>
+  </dialog>
+{/if}
+
+{#snippet taskHead(task: Task)}
+  <div class="insp-head">
+    <div class="insp-head-meta">
+      <span class="insp-id">
+        {task.code}{#if task.archived}{' · archived'}{/if}
+      </span>
+      <span class="saved-state" role="status">{savedToast ?? ''}</span>
+    </div>
+    <div class="insp-head-actions">
+      <button type="button" class="icon-btn" aria-label="Previous task" title="Previous task" aria-disabled={shownIndex <= 0} onclick={() => stepTask(-1)}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4" /></svg>
+      </button>
+      <button type="button" class="icon-btn" aria-label="Next task" title="Next task" aria-disabled={shownIndex < 0 || shownIndex >= shownOrder.length - 1} onclick={() => stepTask(1)}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
+      </button>
+      {#if !inDialog}
+        <button type="button" class="icon-btn" aria-label="Open tasks in a dialog" title="Open tasks in a dialog" onclick={() => setPrefersDialog(true)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3H13v3.5M13 3L9 7M6.5 13H3V9.5M3 13l4-4" /></svg>
+        </button>
+      {:else if panelFits}
+        <button type="button" class="icon-btn" aria-label="Open tasks beside the board" title="Open tasks beside the {effectiveMode}" onclick={() => setPrefersDialog(false)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v9h-11zM9.5 3.5v9" /></svg>
+        </button>
+      {/if}
+      <button type="button" class="icon-btn" aria-label="Close task details" title="Close details (Esc)" onclick={closeTask}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+      </button>
+    </div>
+  </div>
+{/snippet}
+
 {#snippet inspectorContent(task: Task)}
   <div class="insp-body">
-    <input
+    {@render taskTitle()}
+    {@render taskFields(task)}
+    {@render taskNotes()}
+    {@render taskChecklist(task)}
+    {@render taskTags(task)}
+    {@render taskLinks(task)}
+  </div>
+  {@render taskFoot(task)}
+{/snippet}
+
+{#snippet taskTitle()}
+  <div class="grow title-grow" data-text={draftTitle}>
+    <textarea
       class="insp-title-input"
       aria-label="Task title"
-      bind:value={draftTitle}
+      rows="1"
+      bind:value={() => draftTitle, (text) => (draftTitle = text.replace(/\s*\n\s*/g, ' '))}
       onblur={() => commitInspectorDrafts()}
-      onkeydown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-    />
+      onkeydown={(e) => {
+        if (e.key !== 'Enter' || e.isComposing) return
+        e.preventDefault()
+        e.currentTarget.blur()
+      }}
+    ></textarea>
+  </div>
+{/snippet}
 
-    <div class="insp-grid">
-      <div class="insp-row">
-        <label class="lbl" for="task-column-select">Column</label>
-        <select
-          id="task-column-select"
-          value={normalizedColumnId(task.status)}
-          onchange={(e) => patchTask(task.id, { status: e.currentTarget.value })}
-        >
-          {#each columns as col (col.id)}
-            <option value={col.id}>{col.title}</option>
-          {/each}
-        </select>
-      </div>
-
-      <div class="insp-row">
-        <label class="lbl" for="task-priority-select">Priority</label>
-        <select
-          id="task-priority-select"
-          value={task.priority}
-          onchange={(e) => patchTask(task.id, { priority: e.currentTarget.value as TaskPriority })}
-        >
-          {#each TASK_PRIORITIES as p (p.id)}
-            <option value={p.id}>{p.label}</option>
-          {/each}
-        </select>
-      </div>
-
-      <div class="insp-row">
-        <label class="lbl" for="task-assignee-select">Assignee</label>
-        <div class="assignee-field">
-          <select
-            id="task-assignee-select"
-            value={task.assignee ?? ''}
-            onchange={(e) => patchTask(task.id, { assignee: e.currentTarget.value || null })}
-          >
-            <option value="">Unassigned</option>
-            {#each board?.collaborators ?? [] as person (person)}
-              <option value={person}>{person}</option>
-            {/each}
-          </select>
-          {#if board?.me && task.assignee !== board.me}
-            <button
-              type="button"
-              class="ghost"
-              onclick={() => patchTask(task.id, { assignee: board?.me ?? null })}
-            >Claim</button>
-          {/if}
-        </div>
-      </div>
-
-      <div class="insp-row">
-        <label class="lbl" for="task-target-input">Target</label>
-        <div class="target-field">
-          <input
-            id="task-target-input"
-            bind:value={draftTarget}
-            list="task-version-suggestions"
-            placeholder="Later (unversioned)"
-            onfocus={() => (targetFocused = true)}
-            onblur={() => {
-              targetFocused = false
-              commitInspectorDrafts()
-            }}
-            onkeydown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-          />
-          {#if currentVersion || nextVersions.length}
-            <div class="target-chips">
-              {#if currentVersion && draftTarget !== currentVersion}
-                <button
-                  type="button"
-                  class="mini-chip"
-                  onclick={() => {
-                    draftTarget = currentVersion
-                    void patchTask(task.id, { targetVersion: currentVersion })
-                  }}
-                >{currentVersion}</button>
-              {/if}
-              {#each nextVersions as ver (ver)}
-                {#if draftTarget !== ver}
-                  <button
-                    type="button"
-                    class="mini-chip"
-                    onclick={() => {
-                      draftTarget = ver
-                      void patchTask(task.id, { targetVersion: ver })
-                    }}
-                  >{ver}</button>
-                {/if}
-              {/each}
-              {#if draftTarget}
-                <button
-                  type="button"
-                  class="mini-chip"
-                  onclick={() => {
-                    draftTarget = ''
-                    void patchTask(task.id, { targetVersion: null })
-                  }}
-                >Later</button>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      </div>
-    </div>
-
-    <div class="insp-section">
-      <label class="section-lbl" for="task-tag-input">Tags</label>
-      {#if task.tags.length}
-        <div class="tag-pills">
-          {#each task.tags as tag (tag)}
-            <span class="tag-removable">
-              <span>{tag}</span>
-              <button
-                type="button"
-                class="tag-remove-btn"
-                aria-label={`Remove tag ${tag}`}
-                onclick={() => removeTagFromTask(task, tag)}
-              >
-                <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
-              </button>
-            </span>
-          {/each}
-        </div>
-      {/if}
-      <form
-        class="inline-add"
-        onsubmit={(e) => {
-          e.preventDefault()
-          addTagsToTask(task, newTagText)
-        }}
-      >
-        <TagInput
-          id="task-tag-input"
-          bind:value={newTagText}
-          options={allTagOptions}
-          exclude={task.tags}
-          class="insp-tag-input"
-          placeholder="Add tags (comma separated)"
-          commitOnPick={true}
-          oncommit={(raw) => addTagsToTask(task, raw)}
-        />
-        <button type="submit" class="ghost" disabled={!newTagText.trim()}>Add</button>
-      </form>
-      {#if DEFAULT_TAGS.some((t) => !task.tags.includes(t))}
-        <div class="tag-presets">
-          {#each DEFAULT_TAGS.filter((t) => !task.tags.includes(t)) as preset (preset)}
-            <button type="button" class="tag-preset-btn" onclick={() => addTagsToTask(task, preset)}>+ {preset}</button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <div class="insp-section">
-      <label class="section-lbl" for="task-notes-area">Notes</label>
+{#snippet taskNotes()}
+  <div class="insp-section">
+    <label class="section-lbl" for="task-notes-area">Notes</label>
+    <div class="grow notes-grow" data-text={draftNotes}>
       <textarea
         id="task-notes-area"
-        rows="4"
         placeholder="Context, crash details, or reproduction steps"
         bind:value={draftNotes}
         onblur={() => commitInspectorDrafts()}
       ></textarea>
     </div>
+  </div>
+{/snippet}
 
-    <div class="insp-section">
-      <div class="section-head-row">
-        <span class="section-lbl">
-          Checklist{#if task.subtasks.length}{' '}({task.subtasks.filter((s) => s.done).length}/{task.subtasks.length}){/if}
-        </span>
+{#snippet taskFields(task: Task)}
+  <div class="insp-grid">
+    <div class="insp-row">
+      <label class="lbl" for="task-column-select">Column</label>
+      <select
+        id="task-column-select"
+        value={normalizedColumnId(task.status)}
+        onchange={(e) => patchTask(task.id, { status: e.currentTarget.value })}
+      >
+        {#each columns as col (col.id)}
+          <option value={col.id}>{col.title}</option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="insp-row">
+      <label class="lbl" for="task-priority-select">Priority</label>
+      <select
+        id="task-priority-select"
+        value={task.priority}
+        onchange={(e) => patchTask(task.id, { priority: e.currentTarget.value as TaskPriority })}
+      >
+        {#each TASK_PRIORITIES as p (p.id)}
+          <option value={p.id}>{p.label}</option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="insp-row">
+      <div class="lbl-row">
+        <label class="lbl" for="task-assignee-select">Assignee</label>
+        {#if board?.me && task.assignee !== board.me}
+          <button type="button" class="link" onclick={() => patchTask(task.id, { assignee: board?.me ?? null })}>Claim</button>
+        {/if}
       </div>
-      {#if task.subtasks.length}
-        <div class="subtask-list">
-          {#each task.subtasks as sub (sub.id)}
-            <div class="subtask-row">
-              <label class="subtask-item" class:checked={sub.done}>
-                <input
-                  type="checkbox"
-                  checked={sub.done}
-                  onchange={(e) => toggleSubtask(task, sub.id, e.currentTarget.checked)}
-                />
-                <span>{sub.text}</span>
-              </label>
+      <div class="assignee-field">
+        <select
+          id="task-assignee-select"
+          value={task.assignee ?? ''}
+          onchange={(e) => patchTask(task.id, { assignee: e.currentTarget.value || null })}
+        >
+          <option value="">Unassigned</option>
+          {#each board?.collaborators ?? [] as person (person)}
+            <option value={person}>{person}</option>
+          {/each}
+        </select>
+      </div>
+    </div>
+
+    <div class="insp-row">
+      <label class="lbl" for="task-target-input">Target</label>
+      <div class="target-field">
+        <input
+          id="task-target-input"
+          bind:value={draftTarget}
+          list="task-version-suggestions"
+          placeholder="Later (unversioned)"
+          onfocus={() => (targetFocused = true)}
+          onblur={() => {
+            targetFocused = false
+            commitInspectorDrafts()
+          }}
+          onkeydown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+        />
+      </div>
+    </div>
+
+    {#if currentVersion || nextVersions.length}
+      <div class="target-chips">
+        {#if currentVersion && draftTarget !== currentVersion}
+          <button
+            type="button"
+            class="mini-chip"
+            onclick={() => {
+              draftTarget = currentVersion
+              void patchTask(task.id, { targetVersion: currentVersion })
+            }}
+          >{currentVersion}</button>
+        {/if}
+        {#each nextVersions as ver (ver)}
+          {#if draftTarget !== ver}
+            <button
+              type="button"
+              class="mini-chip"
+              onclick={() => {
+                draftTarget = ver
+                void patchTask(task.id, { targetVersion: ver })
+              }}
+            >{ver}</button>
+          {/if}
+        {/each}
+        {#if draftTarget}
+          <button
+            type="button"
+            class="mini-chip"
+            onclick={() => {
+              draftTarget = ''
+              void patchTask(task.id, { targetVersion: null })
+            }}
+          >Later</button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet taskTags(task: Task)}
+  <div class="insp-section">
+    <label class="section-lbl" for="task-tag-input">Tags</label>
+    {#if task.tags.length}
+      <div class="tag-pills">
+        {#each task.tags as tag (tag)}
+          <span class="tag-removable">
+            <span>{tag}</span>
+            <button
+              type="button"
+              class="tag-remove-btn"
+              aria-label={`Remove tag ${tag}`}
+              onclick={() => removeTagFromTask(task, tag)}
+            >
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+            </button>
+          </span>
+        {/each}
+      </div>
+    {/if}
+    <form
+      class="inline-add"
+      onsubmit={(e) => {
+        e.preventDefault()
+        addTagsToTask(task, newTagText)
+      }}
+    >
+      <TagInput
+        id="task-tag-input"
+        bind:value={newTagText}
+        options={allTagOptions}
+        exclude={task.tags}
+        class="insp-tag-input"
+        placeholder="Add tags"
+        commitOnPick={true}
+        oncommit={(raw) => addTagsToTask(task, raw)}
+      />
+      <button type="submit" class="ghost" disabled={!newTagText.trim()}>Add</button>
+    </form>
+    {#if DEFAULT_TAGS.some((t) => !task.tags.includes(t))}
+      <div class="tag-presets">
+        {#each DEFAULT_TAGS.filter((t) => !task.tags.includes(t)) as preset (preset)}
+          <button type="button" class="tag-preset-btn" onclick={() => addTagsToTask(task, preset)}>+ {preset}</button>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet taskChecklist(task: Task)}
+  <div class="insp-section">
+    <div class="section-head-row">
+      <span class="section-lbl">
+        Checklist{#if task.subtasks.length}{' '}({task.subtasks.filter((s) => s.done).length}/{task.subtasks.length}){/if}
+      </span>
+    </div>
+    {#if task.subtasks.length}
+      <div class="subtask-list">
+        {#each task.subtasks as sub (sub.id)}
+          <div class="subtask-row">
+            <label class="subtask-item" class:checked={sub.done}>
+              <input
+                type="checkbox"
+                checked={sub.done}
+                onchange={(e) => toggleSubtask(task, sub.id, e.currentTarget.checked)}
+              />
+              <span>{sub.text}</span>
+            </label>
+            <button
+              type="button"
+              class="icon-btn subtle"
+              aria-label={`Remove step ${sub.text}`}
+              onclick={() => removeSubtask(task, sub.id)}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    <form
+      class="inline-add"
+      onsubmit={(e) => {
+        e.preventDefault()
+        addSubtask(task)
+      }}
+    >
+      <input
+        bind:value={newSubtaskText}
+        placeholder="Add a step"
+        aria-label="Add checklist step"
+      />
+      <button type="submit" class="ghost" disabled={!newSubtaskText.trim()}>Add</button>
+    </form>
+  </div>
+{/snippet}
+
+{#snippet taskLinks(task: Task)}
+  <div class="insp-section">
+    <div class="section-head-row">
+      <span class="section-lbl">Linked in pack</span>
+      <button bind:this={linkTriggerEl} type="button" class="ghost" onclick={() => (linkAddOpen = !linkAddOpen)}>
+        {linkAddOpen ? 'Cancel' : '+ Link'}
+      </button>
+    </div>
+    {#if linkAddOpen}
+      <PackLinkPicker {pack} existingLinks={task.links} onadd={(link) => addLink(task, link)} />
+    {/if}
+    {#if task.links.length}
+      <div class="links-list">
+        {#each task.links as link, i (i)}
+          <div class="link-card">
+            <span class="file link-path" title={link.target}>{link.target}</span>
+            <span class="link-actions">
+              <button type="button" class="link" onclick={() => openLink(link)}>
+                Open in {link.kind === 'file' ? 'Files' : 'Mods'}
+              </button>
               <button
                 type="button"
                 class="icon-btn subtle"
-                aria-label={`Remove step ${sub.text}`}
-                onclick={() => removeSubtask(task, sub.id)}
+                aria-label={`Remove link ${link.target}`}
+                onclick={() => removeLink(task, i)}
               >
                 <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
               </button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-      <form
-        class="inline-add"
-        onsubmit={(e) => {
-          e.preventDefault()
-          addSubtask(task)
-        }}
-      >
-        <input
-          bind:value={newSubtaskText}
-          placeholder="Add a step"
-          aria-label="Add checklist step"
-        />
-        <button type="submit" class="ghost" disabled={!newSubtaskText.trim()}>Add</button>
-      </form>
-    </div>
-
-    <div class="insp-section">
-      <div class="section-head-row">
-        <span class="section-lbl">Linked in pack</span>
-        <button bind:this={linkTriggerEl} type="button" class="ghost" onclick={() => (linkAddOpen = !linkAddOpen)}>
-          {linkAddOpen ? 'Cancel' : '+ Link'}
-        </button>
+            </span>
+          </div>
+        {/each}
       </div>
-      {#if linkAddOpen}
-        <PackLinkPicker {pack} existingLinks={task.links} onadd={(link) => addLink(task, link)} />
-      {/if}
-      {#if task.links.length}
-        <div class="links-list">
-          {#each task.links as link, i (i)}
-            <div class="link-card">
-              <span class="file link-path" title={link.target}>{link.target}</span>
-              <span class="link-actions">
-                <button type="button" class="link" onclick={() => openLink(link)}>
-                  Open in {link.kind === 'file' ? 'Files' : 'Mods'}
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn subtle"
-                  aria-label={`Remove link ${link.target}`}
-                  onclick={() => removeLink(task, i)}
-                >
-                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
-                </button>
-              </span>
-            </div>
-          {/each}
-        </div>
-      {:else if !linkAddOpen}
-        <p class="muted small">Link a file or mod to click+jump to from this card.</p>
-      {/if}
-    </div>
+    {:else if !linkAddOpen}
+      <p class="muted small">Link a file or mod to click+jump to from this card.</p>
+    {/if}
   </div>
+{/snippet}
 
+{#snippet taskFoot(task: Task)}
   <div class="insp-foot">
     <div class="insp-foot-left">
       <button type="button" class="ghost" onclick={() => setArchived([task.id], !task.archived)}>
@@ -2656,14 +2858,25 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) clamp(290px, 34%, 360px);
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
     padding-top: 16px;
     overflow: hidden;
   }
 
-  .workspace.no-inspector {
-    grid-template-columns: minmax(0, 1fr);
+  .workspace.docked {
+    grid-template-columns: minmax(0, 1fr) var(--panel-width);
+  }
+
+  .workspace.docked .column {
+    flex: 1 1 0;
+    min-width: 170px;
+  }
+
+  /* The columns need this room, and the column menu still has Archive done. */
+  .workspace.docked .col-archive-btn,
+  .workspace.docked .add-col-slot {
+    display: none;
   }
 
   /* Board mode */
@@ -3385,6 +3598,11 @@
     background: var(--control);
   }
 
+  .icon-btn[aria-disabled='true'] {
+    opacity: 0.4;
+    cursor: default;
+  }
+
   .icon-btn.subtle {
     width: 26px;
     height: 26px;
@@ -3415,36 +3633,159 @@
     gap: 14px;
   }
 
-  .insp-title-input {
+  /* The hidden copy of the text sets the height, so a field is always as tall as what you typed. */
+  .grow {
+    display: grid;
+    min-width: 0;
+  }
+
+  .grow::after {
+    content: attr(data-text) ' ';
+    visibility: hidden;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+  }
+
+  .grow::after,
+  .grow textarea {
+    grid-area: 1 / 1;
+    min-width: 0;
+    width: 100%;
+    font-family: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .grow textarea {
+    resize: none;
+    overflow: hidden;
+  }
+
+  .title-grow::after,
+  .title-grow textarea {
+    padding: 5px 8px;
     font-size: var(--step-1);
     font-weight: 800;
     line-height: 1.25;
-    padding: 6px 8px;
+  }
+
+  .title-grow textarea:not(:hover, :focus) {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .title-grow {
+    margin-inline: -8px;
+  }
+
+  .notes-grow {
+    min-height: 130px;
+  }
+
+  .notes-grow::after,
+  .notes-grow textarea {
+    padding: 8px 10px;
+    font-size: var(--step--1);
+    line-height: 1.5;
+  }
+
+  .insp-head-actions {
+    display: flex;
+    gap: 2px;
+  }
+
+  .task-dialog {
+    width: min(860px, calc(100vw - 64px));
+    max-width: none;
+    height: min(680px, calc(100vh - 64px));
+    max-height: none;
+    padding: 0;
+    overflow: hidden;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-panel);
+    box-shadow: 0 12px 32px var(--shadow);
+  }
+
+  .task-dialog::backdrop {
+    background: var(--shadow);
+  }
+
+  .task-dialog:focus {
+    outline: none;
+  }
+
+  .dialog-shell {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .dialog-error {
+    margin: 0;
+    padding: 10px 22px 0;
+  }
+
+  .insp-body.wide {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 220px;
+    align-content: start;
+    gap: 28px;
+    padding: 16px 22px 24px;
+  }
+
+  .dialog-main,
+  .dialog-side {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .wide .title-grow::after,
+  .wide .title-grow textarea {
+    font-size: 21px;
+  }
+
+  .wide .notes-grow {
+    min-height: 200px;
+  }
+
+  .wide .notes-grow::after,
+  .wide .notes-grow textarea {
+    font-size: var(--step-0);
+    line-height: 1.6;
   }
 
   .insp-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 8px;
+  }
+
+  .wide .insp-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .insp-row {
     display: grid;
-    grid-template-columns: 74px minmax(0, 1fr);
-    align-items: start;
-    gap: 8px;
+    align-content: start;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--step--1);
   }
 
   .insp-row .lbl {
-    padding-top: 7px;
     color: var(--muted);
+    font-size: var(--step--2);
     font-weight: 600;
   }
 
   .insp-row select,
   .insp-row input {
     width: 100%;
+    min-width: 0;
     padding: 5px 8px;
     font-size: var(--step--1);
   }
@@ -3459,6 +3800,26 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .target-chips {
+    grid-column: 1 / -1;
+    justify-content: end;
+    margin-top: -4px;
+  }
+
+  .wide .target-chips {
+    justify-content: start;
+  }
+
+  .lbl-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .lbl-row .link {
+    font-size: var(--step--2);
   }
 
   .target-chips,
@@ -3565,13 +3926,6 @@
     stroke-linecap: round;
   }
 
-  .insp-section textarea {
-    width: 100%;
-    font-size: var(--step--1);
-    line-height: 1.45;
-    padding: 8px 10px;
-  }
-
   .subtask-list {
     display: flex;
     flex-direction: column;
@@ -3602,6 +3956,7 @@
   }
 
   .subtask-item input {
+    flex: none;
     margin-top: 3px;
   }
 

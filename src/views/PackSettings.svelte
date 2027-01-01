@@ -705,23 +705,18 @@
         </div>
         <div class="check-line">
           <label class="check">
-            <input type="checkbox" bind:checked={config.discord.condense_mod_updates} onchange={() => saveDiscordField('condense-mod-updates', 'condense_mod_updates')} /> Condense the mod updates list into an "Updated N mods" line
-          </label>
-          {@render badge('condense-mod-updates')}
-        </div>
-        <div class="check-line">
-          <label class="check">
             <input type="checkbox" bind:checked={config.discord.announce_on_approval} onchange={() => saveDiscordField('announce-on-approval', 'announce_on_approval')} /> Announce each release once every platform it's on has approved it
           </label>
           {@render badge('announce-on-approval')}
         </div>
         <p class="hint">packraven checks every few minutes while it's running in the tray. You can also announce a release by hand from Releases.</p>
+        <p class="hint">Preview the next post, or shorten its list of updated mods, in <button type="button" class="link" onclick={() => { nav.anchor = 'condense-updates'; nav.view = 'changes' }}>Changes</button>.</p>
       </section>
       {/if}
 
       {#if packSettingsView.tab === 'publishing' && updateChecker}
         <section aria-labelledby="update-checker-title">
-          <h3 id="update-checker-title" tabindex="-1">Modpack Update Checker</h3>
+          <h3 id="update-checker-title" tabindex="-1">{updateChecker.modName}</h3>
           {#if updateChecker.kind === 'github'}
             {@const repo = updateChecker.repo}
             <div class="hint checker-intro">
@@ -736,11 +731,13 @@
             </div>
             <div class="check-line">
               <label class="check">
-                <input type="checkbox" bind:checked={config.update_checker.add_releases} onchange={saveAddReleases} /> Add new releases to the update checker
+                <input type="checkbox" bind:checked={config.update_checker.add_releases} onchange={saveAddReleases} /> Add new releases to {updateChecker.usesUpdateTypes ? 'the update checker' : repoName(repo)}
               </label>
               {@render badge('update-checker-add')}
             </div>
-            {#if config.update_checker.add_releases}
+            {#if !config.update_checker.add_releases}
+              <p class="hint">Publish leaves releases out of {updateChecker.usesUpdateTypes ? 'the update checker unless you pick an update type there' : `${repoName(repo)} unless you choose to add them there`}.</p>
+            {:else if updateChecker.usesUpdateTypes}
               <div class="field">
                 <div class="label-row">
                   <label for="update-type">Update type</label>
@@ -752,12 +749,10 @@
                 <span class="hint" id="update-type-effect">{updateTypeEffect(config.update_checker.update_type, updateChecker.forceCompatible)}</span>
                 <span class="hint" id="update-type-hint">Publish starts with this type for each release, and you can change it there.</span>
               </div>
-            {:else}
-              <p class="hint">Publish leaves releases out of the update checker unless you pick an update type there.</p>
             {/if}
           {:else}
             {@const configPath = updateChecker.configPath}
-            <p class="hint">{updateChecker.reason} Until then, add releases to the update checker yourself.</p>
+            <p class="hint">{updateChecker.reason} Until then, add releases to its repository yourself.</p>
             <p><button type="button" class="link" onclick={() => showInFiles(configPath)}>Open the config in Files</button></p>
           {/if}
         </section>

@@ -1119,8 +1119,11 @@
   {/if}
   {#if clientRunning}
     <Notice tone="warn">
-      <p>Close or kill the test client to update, disable or remove mods, since it has their files open. You can still add or enable mods, and the client will load them when you restart it.</p>
-      <p><button onclick={ontest}>Show the client log</button></p>
+      <!-- This shows for the whole session, so we keep it to one line to leave room for the list. -->
+      <p class="client-open">
+        Close the client to update, disable or remove mods. Mods you add or enable load when you restart it.
+        <button class="link" onclick={ontest}>Show the client log</button>
+      </p>
     </Notice>
   {/if}
   <!-- While you add mods, notices about the installed files would push the results down. -->
@@ -1581,8 +1584,12 @@
     text-overflow: ellipsis;
   }
 
-  .head p {
+  .title p {
     max-width: 64ch;
+  }
+
+  .client-open {
+    max-width: none;
   }
 
   .tab-row {
@@ -1680,6 +1687,7 @@
      game apart from changing mods. */
   .actions {
     display: flex;
+    margin-left: auto;
     flex-wrap: wrap;
     align-items: center;
     justify-content: end;

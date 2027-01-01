@@ -34,6 +34,7 @@ pub struct Announcement {
     pub timestamp: String,
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub site: &'static str,
     pub name: Option<String>,

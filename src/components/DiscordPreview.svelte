@@ -115,7 +115,9 @@
   }
 </script>
 
-<div class="discord" role="region" aria-label={label}>
+<!-- A long post scrolls when its container sets a height, and WebKit only lets you scroll by keyboard what you can focus. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="discord" role="region" aria-label={label} tabindex="0">
   <div class="message">
     {#if imageSource(payload.avatar_url)}
       <img class="avatar" src={imageSource(payload.avatar_url)} alt="" />
@@ -236,6 +238,8 @@
 
     color-scheme: dark;
     max-width: 640px;
+    max-height: var(--preview-max-height, none);
+    overflow: auto;
     padding: 14px 16px 16px 0;
     font-size: var(--step-0);
     line-height: 1.375;

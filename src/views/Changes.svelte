@@ -4,11 +4,13 @@
   import { onMount, untrack } from 'svelte'
   import { listen } from '@tauri-apps/api/event'
   import { open } from '@tauri-apps/plugin-dialog'
-  import { api, errorText, type Overview } from '../lib/api'
+  import { api, errorText, type Overview, type PackConfig } from '../lib/api'
+  import { changedParts } from '../lib/fileNames'
   import { changesCache } from '../lib/changesCache.svelte'
   import { gitCache } from '../lib/gitCache.svelte'
   import { shortcut } from '../lib/platform'
   import { appSettingsView, nav, packSettingsView } from '../lib/nav.svelte'
+  import AnnouncementPreview from '../components/AnnouncementPreview.svelte'
   import RenderedChangelog from '../components/RenderedChangelog.svelte'
   import LinkedText from '../components/LinkedText.svelte'
   import { job, onJobEnd } from '../lib/jobs.svelte'
@@ -22,6 +24,7 @@
     changesCache.notes = ''
     changesCache.savedNotes = ''
     changesCache.diff = null
+    changesCache.modChanges = ''
     changesCache.keys = null
   })
 
@@ -37,12 +40,36 @@
     if (changesCache.pack === pack) changesCache.notes = notes
   })
 
+  let config = $state<PackConfig | null>(null)
+  let hasWebhook = $state<boolean | null>(null)
+  let announcementImages = $state<string[]>([])
+  let condenseError = $state<string | null>(null)
+
+  function loadDiscordSettings() {
+    api.getPackConfig().then((fresh) => (config = fresh), () => (config = null))
+    api.getWebhook().then((webhook) => (hasWebhook = !!webhook), () => (hasWebhook = false))
+    api.getPendingAnnouncementImages().then((images) => (announcementImages = images), () => (announcementImages = []))
+  }
+
+  async function saveCondense(event: Event) {
+    const condense = (event.currentTarget as HTMLInputElement).checked
+    if (!pack || !config) return
+    condenseError = null
+    config.discord.condense_mod_updates = condense
+    try {
+      await api.setCondenseModUpdates(pack, condense)
+    } catch (error) {
+      if (config) config.discord.condense_mod_updates = !condense
+      condenseError = `Couldn't save that: ${errorText(error)}`
+    }
+  }
+
   function loadNotes() {
     api
       .getNotes()
-      .catch(() => '')
+      .catch(() => null)
       .then((fresh) => {
-        if (changesCache.pack !== pack) return
+        if (fresh === null || changesCache.pack !== pack) return
         // Keep unsaved typing if you already edited notes before this background read finished.
         if (notes === savedNotes) notes = fresh
         savedNotes = fresh
@@ -59,14 +86,19 @@
     )
     loadNotes()
     loadDiff()
+    loadDiscordSettings()
     const unlistenFs = listen<{ paths: string[] }>('fs-change', ({ payload }) => {
       if (payload.paths.includes('changelog.md')) loadNotes()
+      if (payload.paths.includes('packraven.toml')) loadDiscordSettings()
     })
     const unlistenGit = listen('git-change', () => {
       loadNotes()
       loadDiff()
+      loadDiscordSettings()
     })
+    const unlistenMods = listen('mod-list-changed', () => loadDiff())
     return () => {
+      unlistenMods.then((stop) => stop())
       unlistenFs.then((stop) => stop())
       unlistenGit.then((stop) => stop())
     }
@@ -98,8 +130,8 @@
     ].filter((item) => item !== null)
   })
 
-  function go(page: 'pack' | 'settings', anchor: string) {
-    if (page === 'pack') packSettingsView.tab = 'publishing'
+  function go(page: 'pack' | 'settings', anchor: string, tab: 'publishing' | 'discord' = 'publishing') {
+    if (page === 'pack') packSettingsView.tab = tab
     if (page === 'settings') appSettingsView.tab = 'accounts'
     nav.anchor = anchor
     nav.view = page
@@ -139,9 +171,10 @@
   async function loadDiff() {
     loadingDiff = true
     try {
-      const fresh = (await api.changelogPreview()).diff
+      const { diff: fresh, modChanges } = await api.changelogPreview()
       if (changesCache.pack !== pack) return
       if (!changesCache.diff || JSON.stringify(changesCache.diff) !== JSON.stringify(fresh)) changesCache.diff = fresh
+      changesCache.modChanges = modChanges
       diffError = null
     } catch (error) {
       if (changesCache.pack === pack) diffError = errorText(error)
@@ -203,30 +236,29 @@
     }
   }
 
-  type NotesMode = 'write' | 'split' | 'preview'
+  type PreviewTab = 'discord' | 'changelog'
 
-  const NOTES_MODES: { id: NotesMode; label: string }[] = [
-    { id: 'write', label: 'Write' },
-    { id: 'split', label: 'Split' },
-    { id: 'preview', label: 'Preview' },
+  const PREVIEW_TABS: { id: PreviewTab; label: string }[] = [
+    { id: 'discord', label: 'Discord' },
+    { id: 'changelog', label: 'Changelog' },
   ]
-  const NOTES_MODE_KEY = 'packraven.notesMode'
+  const PREVIEW_TAB_KEY = 'packraven.changesPreview'
 
-  let notesMode = $state<NotesMode>(storedNotesMode())
+  let chosenTab = $state<PreviewTab | null>(storedPreviewTab())
+  let previewTab = $derived<PreviewTab>(chosenTab ?? (hasWebhook === false ? 'changelog' : 'discord'))
 
-  function storedNotesMode(): NotesMode {
+  function storedPreviewTab(): PreviewTab | null {
     try {
-      const stored = localStorage.getItem(NOTES_MODE_KEY)
-      return NOTES_MODES.some((m) => m.id === stored) ? (stored as NotesMode) : 'write'
+      return PREVIEW_TABS.find((tab) => tab.id === localStorage.getItem(PREVIEW_TAB_KEY))?.id ?? null
     } catch {
-      return 'write'
+      return null
     }
   }
 
-  function setNotesMode(mode: NotesMode) {
-    notesMode = mode
+  function setPreviewTab(tab: PreviewTab) {
+    chosenTab = tab
     try {
-      localStorage.setItem(NOTES_MODE_KEY, mode)
+      localStorage.setItem(PREVIEW_TAB_KEY, tab)
     } catch {}
   }
 
@@ -241,10 +273,13 @@
       saveNotes()
     } else if (key === 'v' && event.shiftKey) {
       event.preventDefault()
-      setNotesMode(NOTES_MODES[(NOTES_MODES.findIndex((m) => m.id === notesMode) + 1) % NOTES_MODES.length].id)
+      setPreviewTab(previewTab === 'discord' ? 'changelog' : 'discord')
     }
   }
 
+  // Publishing puts the two parts together the same way (render in changelog.rs).
+  let fullChangelog = $derived([notes.trimEnd(), changesCache.modChanges].filter((part) => part.trim()).join('\n\n'))
+  let condensable = $derived(!!config && (!!hasWebhook || previewTab === 'discord'))
   let changeCount = $derived(diff ? diff.added.length + diff.updated.length + diff.removed.length : 0)
   let archivedNote = $derived(
     overview?.lastTag ? `packraven archived the notes for ${overview.lastTag} to changelogs/${overview.lastVersion}.md when you published it.` : null,
@@ -353,39 +388,17 @@
     </p>
   {/if}
 
-  <div class="columns" class:wide={notesMode === 'split'}>
-    <div class="column">
-      <div class="label-row">
-        <label for="release-notes">Release notes <span class="file">changelog.md</span></label>
-        <span class="modes" role="group" aria-label="Release notes view">
-          {#each NOTES_MODES as mode (mode.id)}
-            <button class="mode" aria-pressed={notesMode === mode.id} title="{mode.label} ({shortcut('Ctrl+Shift+V')} switches)" onclick={() => setNotesMode(mode.id)}>
-              {mode.label}
-            </button>
-          {/each}
-        </span>
-      </div>
-      <div class="notes" class:split={notesMode === 'split'}>
-        {#if notesMode !== 'preview'}
-          <textarea
-            id="release-notes"
-            bind:value={notes}
-            onblur={saveNotes}
-            rows="16"
-            placeholder="What's new? Don't worry about mod changes, we'll add those automatically."
-            aria-describedby="notes-status"
-          ></textarea>
-        {/if}
-        {#if notesMode !== 'write'}
-          {#if notes.trim()}
-            <RenderedChangelog markdown={notes} label="Release notes preview" />
-          {:else}
-            <p class="muted empty-preview">
-              {notesMode === 'split' ? 'Your notes show here as CurseForge will render them.' : 'No release notes yet. Switch to Write or Split to add some.'}
-            </p>
-          {/if}
-        {/if}
-      </div>
+  <div class="columns">
+    <div class="column notes">
+      <label class="title" for="release-notes">Release notes <span class="file">changelog.md</span></label>
+      <textarea
+        id="release-notes"
+        bind:value={notes}
+        onblur={saveNotes}
+        rows="16"
+        placeholder="What's new? Don't worry about mod changes, we'll add those automatically."
+        aria-describedby="notes-status"
+      ></textarea>
       <div class="row">
         <button onclick={saveNotes} disabled={notes === savedNotes}>Save notes <kbd aria-hidden="true">{shortcut('Ctrl+S')}</kbd></button>
         <span id="notes-status" class:muted={!notesError} class:failed={!!notesError} role="status">
@@ -394,10 +407,10 @@
       </div>
     </div>
 
-    <div class="column">
-      <div class="row">
-        <h3>{diff?.since ? `Changes since ${diff.since}` : 'Changes since the last release'}</h3>
-        <button onclick={loadDiff} disabled={loadingDiff}>{loadingDiff ? 'Checking' : 'Refresh'}</button>
+    <div class="column changes">
+      <div class="title-row">
+        <h3 class="title">{diff?.since ? `Changes since ${diff.since}` : 'Changes since the last release'}</h3>
+        <button class="refresh" onclick={loadDiff} disabled={loadingDiff}>{loadingDiff ? 'Checking' : 'Refresh'}</button>
       </div>
       <p class="muted">
         {#if diff?.baseline}
@@ -422,11 +435,12 @@
           {#if list.length}
             <section class="change-group" aria-label="{title} mods">
               <h4>{title} <span class="chip {tone}">{list.length}</span></h4>
+              {#if title === 'Updated' && condensable}{@render condenseSetting()}{/if}
               <ul class="release-changes">
                 {#each list as change (change.name)}
                   <li>
                     {change.name}
-                    {#if change.from}<span class="muted file">{change.from} to {change.to}</span>{/if}
+                    {#if change.from}<span class="muted file" title="{change.from} to {change.to}">{changedParts(change.from, change.to ?? '?').join(' to ')}</span>{/if}
                   </li>
                 {/each}
               </ul>
@@ -435,8 +449,58 @@
         {/each}
       {/if}
     </div>
+
+    <div class="column preview">
+      <div class="title-row">
+        <h3 class="title">Preview</h3>
+        <span class="modes" role="group" aria-label="Preview">
+          {#each PREVIEW_TABS as tab (tab.id)}
+            <button class="mode" aria-pressed={previewTab === tab.id} title="{tab.label} ({shortcut('Ctrl+Shift+V')} switches)" onclick={() => setPreviewTab(tab.id)}>
+              {tab.label}
+            </button>
+          {/each}
+        </span>
+      </div>
+      {#if previewTab === 'changelog'}
+        {#if diffError}<p class="muted small">This leaves out the mod changes, since packraven couldn't check them.</p>{/if}
+        {#if fullChangelog}
+          <RenderedChangelog markdown={fullChangelog} label="Changelog preview" />
+        {:else}
+          <p class="muted empty-preview">Your changelog shows here as you write it.</p>
+        {/if}
+      {:else}
+        {#if hasWebhook === false}
+          <p class="muted small">
+            No webhook set, so packraven won't post this.
+            <button class="link" onclick={() => go('pack', 'discord-title', 'discord')}>Set up a webhook</button>
+          </p>
+        {/if}
+        <AnnouncementPreview
+          compose={() => api.composeDraftAnnouncement(savedVersion?.trim() || 'next', announcementImages, notes)}
+          inputs={[savedVersion, announcementImages, config, notes, changesCache.modChanges]}
+          label="Preview of the Discord post"
+          showFitNote
+        />
+      {/if}
+      <!-- Right after a release nothing has been updated yet, so the setting has no list to sit above. -->
+      {#if condensable && diff && !diff.updated.length}<div class="condense-alone">{@render condenseSetting()}</div>{/if}
+    </div>
   </div>
 </div>
+
+{#snippet condenseSetting()}
+  {@const count = diff?.updated.length ?? 0}
+  <label class="check condense">
+    <input id="condense-updates" type="checkbox" checked={config?.discord.condense_mod_updates} onchange={saveCondense} aria-describedby="condense-hint" />
+    Only post the count on Discord
+  </label>
+  <p class="muted small condense-hint" id="condense-hint">
+    {config?.discord.condense_mod_updates
+      ? `Discord announcements will read ${count ? `"Updated ${count} ${count === 1 ? 'mod' : 'mods'}"` : 'how many mods you updated'}. Everywhere else will show the full list.`
+      : 'Discord announcements will show each mod update. If a post is too long, we\'ll remove the mod links and cut it short.'}
+  </p>
+  {#if condenseError}<p class="failed small" role="alert">{condenseError}</p>{/if}
+{/snippet}
 
 <style>
   .view-changes {
@@ -455,58 +519,104 @@
     margin-top: 4px;
   }
 
+  .notes textarea {
+    width: 100%;
+    min-height: 200px;
+    font-size: var(--step-0);
+    line-height: 1.6;
+  }
+
   .columns {
+    --preview-max-height: max(320px, calc(100vh - 290px));
     display: grid;
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-    gap: 40px;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr) minmax(0, 1.25fr);
+    gap: 28px;
     align-items: start;
     margin-top: 8px;
   }
 
-  /* Split needs the width, so we stack Mod changes below the notes. */
-  .columns.wide {
-    grid-template-columns: minmax(0, 1fr);
+  /* A long list of changes scrolls the page, so the preview stays in view beside it. */
+  .preview {
+    position: sticky;
+    top: 0;
   }
 
-  /* 732px is the pane's width in a 1000px window with no split. */
-  @container pane (max-width: 732px) {
+  @container pane (max-width: 1140px) {
     .columns {
-      grid-template-columns: minmax(0, 1fr);
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      /* The second row takes the preview's extra height, so the changes stay right below the notes. */
+      grid-template-rows: auto 1fr;
+      grid-template-areas: 'notes preview' 'changes preview';
+    }
+
+    .notes {
+      grid-area: notes;
+    }
+
+    .changes {
+      grid-area: changes;
+    }
+
+    .preview {
+      grid-area: preview;
+    }
+
+    .notes textarea {
+      height: 300px;
     }
   }
 
-  .label-row {
+  @container pane (max-width: 600px) {
+    .columns {
+      --preview-max-height: 60vh;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: none;
+      grid-template-areas: 'notes' 'preview' 'changes';
+    }
+
+    .preview {
+      position: static;
+    }
+  }
+
+  .title-row {
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 6px 12px;
+    min-height: 32px;
   }
 
-  .label-row label {
-    display: flex;
-    gap: 8px;
-    align-items: baseline;
+  .title {
     color: var(--text);
     font-size: var(--step-0);
     font-weight: 700;
   }
 
-  .notes {
-    --changelog-max-height: 60vh;
-    display: grid;
+  .refresh {
+    padding: 2px 10px;
+    font-size: var(--step--1);
   }
 
-  .notes.split {
-    --changelog-max-height: none;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-auto-rows: minmax(280px, 60vh);
-    gap: 16px;
+  label.title {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    min-height: 32px;
   }
 
-  .notes.split textarea {
-    height: 100%;
-    resize: none;
+  .title .file {
+    font-weight: 400;
+    color: var(--muted);
+  }
+
+  .condense {
+    font-size: var(--step--1);
+  }
+
+  .condense-hint {
+    margin-bottom: 6px;
   }
 
   .empty-preview {
@@ -515,14 +625,10 @@
     border-radius: var(--radius-panel);
   }
 
-  .label-row .file {
-    font-weight: 400;
-    color: var(--muted);
-  }
-
   .column {
     display: grid;
-    gap: 16px;
+    gap: 12px;
+    min-width: 0;
   }
 
   .released {
@@ -595,13 +701,6 @@
 
   .done .mark {
     border-color: var(--forest);
-  }
-
-  .notes textarea {
-    width: 100%;
-    min-height: 280px;
-    font-size: var(--step-0);
-    line-height: 1.6;
   }
 
   .row {

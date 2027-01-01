@@ -180,6 +180,7 @@
   let showCurseforge = $derived(visibleReleases.some((r) => r.curseforge))
   let showModrinth = $derived(visibleReleases.some((r) => r.modrinth || r.modrinthMissing))
   let checkerRepo = $derived(updateChecker?.kind === 'github' ? updateChecker.repo : null)
+  let usesUpdateTypes = $derived(updateChecker?.kind !== 'github' || updateChecker.usesUpdateTypes)
   let showUpdateChecker = $derived(!!checkerRepo || visibleReleases.some((r) => r.updateChecker))
   let columns = $derived(2 + (showCurseforge ? 1 : 0) + (showModrinth ? 1 : 0) + (showUpdateChecker ? 1 : 0))
   const PENDING_POLL_MS = 30_000
@@ -417,7 +418,7 @@
     const type = release.updateChecker?.updateType ?? defaultUpdateType
     const where = checkerRepo ? repoName(checkerRepo) : 'the update checker'
     const lines = [
-      release.updateChecker ? null : `Add ${version} to ${where} as ${asUpdateType(type)}, the default from Pack settings.`,
+      release.updateChecker ? null : usesUpdateTypes ? `Add ${version} to ${where} as ${asUpdateType(type)}, the default from Pack settings.` : `Add ${version} to ${where}.`,
       approved(release) ? null : `Players will see ${version} as an update in game right away, though ${holdups(release).join(', and ')}.`,
     ].filter(Boolean)
     if (lines.length) {
@@ -590,7 +591,7 @@
     <div>
       <h2>Releases</h2>
       <p class="muted">
-        Versions published from packraven on this machine, their status on each platform, {showUpdateChecker ? 'Discord announcements, and Modpack Update Checker entries' : 'and Discord announcements'}.
+        Versions published from packraven on this machine, their status on each platform, {showUpdateChecker ? `Discord announcements, and ${updateChecker?.modName ?? 'Modpack Update Checker'} entries` : 'and Discord announcements'}.
         {#if !hasWebhook}No Discord webhook is set, so packraven won't announce anything.{/if}
       </p>
     </div>
@@ -640,7 +641,7 @@
           {#if showCurseforge}<th>CurseForge</th>{/if}
           {#if showModrinth}<th>Modrinth</th>{/if}
           <th>Discord</th>
-          {#if showUpdateChecker}<th>Update Checker</th>{/if}
+          {#if showUpdateChecker}<th>{updateChecker?.modName.replace('Modpack ', '') ?? 'Update Checker'}</th>{/if}
         </tr>
       </thead>
   {#snippet releaseRows(release: ReleaseStatus)}

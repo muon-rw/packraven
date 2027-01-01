@@ -738,7 +738,7 @@
       `Commit ${uncommitted.length ? `your ${uncommitted.length} uncommitted ${uncommitted.length === 1 ? 'file' : 'files'} and ` : ''}the release as "${commitMessage.trim() || defaultMessage}", tag it ${releaseTag(trimmed)}${push ? ', then push' : ''}.`,
       'Archive the release notes and clear changelog.md for the next release.',
       announces ? `Post to Discord once ${approvalWait}${rolePing ? ', pinging the role' : ''}${attachedImages ? `, with ${attachedImages}` : ''}.` : null,
-      checkerRepo && chosenUpdateType ? `Add it to ${repoName(checkerRepo)} on GitHub as ${asUpdateType(chosenUpdateType)} once ${approvalWait}, so players see it in game.` : null,
+      checkerRepo && chosenUpdateType ? `Add it to ${repoName(checkerRepo)} on GitHub${updateChecker?.kind === 'github' && updateChecker.usesUpdateTypes ? ` as ${asUpdateType(chosenUpdateType)}` : ''} once ${approvalWait}, so players see it in game.` : null,
       checkerRepo && !chosenUpdateType ? `Leave it out of ${repoName(checkerRepo)}, so players won't be told about it in game.` : null,
       versionTasks.length
         ? `${versionTasks.length === 1 ? '1 task is' : `${versionTasks.length} tasks are`} still open for ${trimmed}${versionPrioritySummary ? ` (${versionPrioritySummary})` : ''}.`
@@ -1150,7 +1150,7 @@
       {#if checkerProblem}
         <li class="warn">
           <svg viewBox="0 0 16 16" role="img" aria-label="Warning"><path d="M8 3v6M8 12v1" /></svg>
-          <span>packraven won't be able to add {trimmed || 'this release'} to the update checker. {checkerProblem} <button class="link" onclick={() => { appSettingsView.tab = 'accounts'; nav.anchor = 'github-access-title'; onappsettings() }}>Open App settings</button></span>
+          <span>packraven won't be able to add {trimmed || 'this release'} to {checkerRepo ? repoName(checkerRepo) : 'the update checker'}. {checkerProblem} <button class="link" onclick={() => { appSettingsView.tab = 'accounts'; nav.anchor = 'github-access-title'; onappsettings() }}>Open App settings</button></span>
         </li>
       {/if}
       {#if untestedText}
@@ -1541,19 +1541,23 @@
 
   {#if updateChecker}
     <section class="step" aria-labelledby="update-checker-title">
-      <h3 id="update-checker-title">Modpack Update Checker</h3>
+      <h3 id="update-checker-title">{updateChecker.modName}</h3>
       {#if updateChecker.kind === 'github'}
         {@const repo = updateChecker.repo}
         <label class="update-type">
-          <span class="muted small">Update type for {trimmed || 'this release'}</span>
+          <span class="muted small">{updateChecker.usesUpdateTypes ? 'Update type' : 'In-game changelog'} for {trimmed || 'this release'}</span>
           <select bind:value={updateType} aria-describedby="update-checker-hint">
-            {#each UPDATE_TYPES as { type, label } (type)}<option value={type}>{label} update</option>{/each}
+            {#if updateChecker.usesUpdateTypes}
+              {#each UPDATE_TYPES as { type, label } (type)}<option value={type}>{label} update</option>{/each}
+            {:else}
+              <option value={config?.update_checker.update_type ?? 'minor_breaking'}>Add it</option>
+            {/if}
             <option value="none">Don't add it</option>
           </select>
         </label>
         <div class="muted small" id="update-checker-hint">
           {#if chosenUpdateType}
-            <p>{updateTypeEffect(chosenUpdateType, updateChecker.forceCompatible)}</p>
+            <p>{updateChecker.usesUpdateTypes ? updateTypeEffect(chosenUpdateType, updateChecker.forceCompatible) : 'Modpack Changelogs shows players your release notes the next time they start the game.'}</p>
             <p>We'll only add it to {repoName(repo)} once {approvalWait}.</p>
           {:else}
             <p>packraven leaves it out of {repoName(repo)}, so players won't be told about it in game. You can still add it from Releases.</p>
@@ -1562,7 +1566,7 @@
         </div>
       {:else}
         {@const configPath = updateChecker.configPath}
-        <p class="muted">{updateChecker.reason} Until then, add this release to the update checker yourself.</p>
+        <p class="muted">{updateChecker.reason} Until then, add this release to its repository yourself.</p>
         <p><button class="link" onclick={() => showInFiles(configPath)}>Open the config in Files</button></p>
       {/if}
     </section>
@@ -1710,7 +1714,7 @@
   }
 
   .step {
-    --changelog-max-height: 60vh;
+    --preview-max-height: 60vh;
   }
 
   .commit-field,
